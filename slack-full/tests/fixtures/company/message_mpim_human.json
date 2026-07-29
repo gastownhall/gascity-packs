@@ -1,0 +1,48 @@
+{
+ "token": "live",
+ "team_id": "T0EXAMPLE1",
+ "api_app_id": "A0EXAMPLE1",
+ "type": "event_callback",
+ "event_id": "Ev0EXAMPLE1",
+ O00000000,
+ "event": {
+  "type": "message",
+  "user": "U0EXAMPLE7",
+  "ts": "1700000000.000100",
+  "client_msg_id": "00000000-0000-4000-8000-000000000001",
+  "text": "<@U0EXAMPLE5> <@U0EXAMPLE6>  hello to both",
+  "team": "T0EXAMPLE1",
+  "blocks": [
+   {
+    "type": "rich_text",
+    "block_id": "block-1",
+    "elements": [
+     {
+      "type": "rich_text_section",
+      "elements": [
+       {
+        "type": "user",
+        "user_id": "U0EXAMPLE5"
+       },
+       {
+        "type": "text",
+        "text": " "
+       },
+       {
+        "type": "user",
+        "user_id": "U0EXAMPLE6"
+       },
+       {
+        "type": "text",
+        "text": "  hello to both"
+       }
+      ]
+     }
+    ]
+   }
+  ],
+  "channel": "C0EXAMPLE9",
+  "event_ts": "1700000000.000100",
+  "channel_type": "mpim"
+ }
+}
