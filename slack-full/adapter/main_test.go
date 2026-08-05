@@ -1163,6 +1163,47 @@ func TestDispatchToAliasedSession(t *testing.T) {
 			t.Errorf("body missing %q\n--- body ---\n%s", want, gotBody.Message)
 		}
 	}
+	// No DisplayName on the actor: the sender renders as the bare id
+	// (pre-hq-uxln9 shape preserved when resolution is off or failed).
+	if !strings.Contains(gotBody.Message, "by user U0EXAMPLE3.") {
+		t.Errorf("body missing bare-id sender\n--- body ---\n%s", gotBody.Message)
+	}
+}
+
+// TestDispatchToAliasedSessionRendersResolvedSender: when the inbound
+// envelope carries a resolved Actor.DisplayName, the reminder's sender line
+// reads "Display Name (U0…)" — name for the human, id for audit/reply
+// plumbing (hq-uxln9).
+func TestDispatchToAliasedSessionRendersResolvedSender(t *testing.T) {
+	var gotBody gcSessionMessageRequest
+	gcStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(gcStub.Close)
+
+	cfg := config{gcAPIBase: gcStub.URL, cityName: "example-city"}
+	inbound := externalInboundMessage{
+		ProviderMessageID: "1234.5678",
+		Conversation:      conversationRef{ConversationID: "C0EXAMPLE3"},
+		Actor:             externalActor{ID: "U0EXAMPLE3", DisplayName: "Example Person"},
+		Text:              "ship it",
+	}
+	dispatchToAliasedSession(cfg, "gc-2568", inbound, "mayor")
+	if !strings.Contains(gotBody.Message, "by user Example Person (U0EXAMPLE3).") {
+		t.Errorf("body missing resolved sender\n--- body ---\n%s", gotBody.Message)
+	}
+
+	// DisplayName equal to the id (resolution fell back) must not
+	// duplicate the id.
+	inbound.Actor.DisplayName = "U0EXAMPLE3"
+	dispatchToAliasedSession(cfg, "gc-2568", inbound, "mayor")
+	if !strings.Contains(gotBody.Message, "by user U0EXAMPLE3.") {
+		t.Errorf("body missing bare-id sender for id-valued DisplayName\n--- body ---\n%s", gotBody.Message)
+	}
+	if strings.Contains(gotBody.Message, "U0EXAMPLE3 (U0EXAMPLE3)") {
+		t.Errorf("id-valued DisplayName duplicated the id\n--- body ---\n%s", gotBody.Message)
+	}
 }
 
 // TestDispatchToAliasedSessionPostsWarningReactOnFailure verifies that when
