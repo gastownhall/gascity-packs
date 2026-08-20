@@ -131,3 +131,10 @@ gc slack upload --file /tmp/example-frame.jpg \
                 --thread-ts 1234.5678 \
                 --initial-comment "the example photo"
 ```
+
+Formatting guard: tildes that would accidentally pair into Slack
+strikethrough (e.g. "~$40.5k … ~$12.5k" — tilde as "approximately") are
+neutralized by default with a visually identical substitute (U+223C).
+Deliberate tight-wrapped `~word~` strikethrough, code spans, lone
+tildes, and every other formatting character pass through untouched.
+Pass --raw to send --initial-comment byte-for-byte verbatim.

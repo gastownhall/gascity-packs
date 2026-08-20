@@ -40,7 +40,7 @@ gc slack publish-to-channel --conversation-id <chan-id> \
 After receiving a system reminder like:
 
 ```
-Slack address-by-handle: @mayor addressed you from channel C0B1NSK4N3T (Slack ts 1234.5678) by user U0B1N5KD6HF.
+Slack address-by-handle: @mayor addressed you from channel C0EXAMPLE3 (Slack ts 1234.5678) by user U0EXAMPLE3.
 ```
 
 Reply with:
@@ -50,10 +50,17 @@ tmpfile=$(mktemp); cat > "$tmpfile" <<EOF
 ack — looking now
 EOF
 gc slack publish-to-channel \
-  --conversation-id C0B1NSK4N3T \
+  --conversation-id C0EXAMPLE3 \
   --thread-ts 1234.5678 \
   --body-file "$tmpfile"
 ```
 
 The reply threads under the human's message and posts as your
 registered Slack identity.
+
+Formatting guard: tildes that would accidentally pair into Slack
+strikethrough (e.g. "~$40.5k … ~$12.5k" — tilde as "approximately") are
+neutralized by default with a visually identical substitute (U+223C).
+Deliberate tight-wrapped `~word~` strikethrough, code spans, lone
+tildes, and every other formatting character pass through untouched.
+Pass --raw to send the body byte-for-byte verbatim.
