@@ -262,6 +262,9 @@ func TestHandlePublishKeyedAutoLinksReadBackWithoutDuplicate(t *testing.T) {
 		wantDelivered        bool
 	}{
 		{"labeled URL", "see https://docs.slack.dev/", "see <https://docs.slack.dev/|https://docs.slack.dev/>", true},
+		{"bare domain auto-link", "see example.vc", "see <http://example.vc|example.vc>", true},
+		{"bare domain HTTPS auto-link", "see example.sh/docs", "see <https://example.sh/docs|example.sh/docs>", true},
+		{"bare domain different destination", "see example.vc", "see <http://attacker.com|example.vc>", false},
 		{"www auto-link", "see www.example.com", "see <http://www.example.com|www.example.com>", true},
 		{"legacy documented www auto-link", "see www.example.com", "see <http://example.com|www.example.com>", true},
 		{"different destination", "see www.example.com", "see <http://www.attacker.com|www.example.com>", false},
