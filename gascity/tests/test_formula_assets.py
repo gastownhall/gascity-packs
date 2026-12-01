@@ -5,6 +5,7 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -4578,7 +4579,17 @@ description = "Override sink that writes the base triage report contract."
 
             env = {
                 **os.environ,
-                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                # The gates call `python3` from PATH. Put the interpreter that
+                # runs this suite first, so the declared dependencies CI installs
+                # for it (PyYAML, jsonschema) are the ones the gates see instead
+                # of whatever python3 the host happens to expose.
+                "PATH": os.pathsep.join(
+                    (
+                        str(bin_dir),
+                        str(pathlib.Path(sys.executable).parent),
+                        os.environ.get("PATH", ""),
+                    )
+                ),
                 "BD_SHOW_DIR": str(show_dir),
                 "GC_BEAD_ID": bead_id,
                 **(extra_env or {}),
