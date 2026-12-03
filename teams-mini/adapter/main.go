@@ -13,11 +13,16 @@
 //     addressed to the mayor session (override with
 //     TEAMS_MINI_INBOUND_TARGET).
 //
-//   - Outbound: a UDS endpoint (/post-message) that posts plain text into
-//     a Teams conversation via the Bot Framework REST API, using a token
-//     obtained with the app id + password. The pack's
+//   - Outbound: an internal endpoint (/post-message) that posts plain text
+//     into a Teams conversation via the Bot Framework REST API, using a
+//     token obtained with the app id + password. The pack's
 //     commands/post-message.sh wrapper reaches it through gc's
-//     /svc/teams-mini reverse proxy. This is the only outbound verb.
+//     /svc/teams-mini reverse proxy. The same listener serves /publish,
+//     the extmsg callback gc uses to send a message through a registered
+//     adapter, so gc-initiated replies reach Teams too.
+//
+//   - Hardened cities: when gc requires an X-GC-City-Write grant on every
+//     city write, TEAMS_MINI_GRANT_COMMAND mints one per gc call (grant.go).
 //
 // Teams has no ingress-free transport: unlike Slack's Socket Mode, the Bot
 // Framework always POSTs to a public URL, so a TLS terminator or tunnel in
@@ -62,6 +67,10 @@
 //	REGISTER_ON_START          "true" (default) self-registers as an extmsg adapter.
 //	ADAPTER_PROVIDER           extmsg provider name (default "teams").
 //	TEAMS_MINI_INBOUND_TARGET  Session handle inbound mentions address (default "mayor").
+//	TEAMS_MINI_GRANT_COMMAND   Command that mints an X-GC-City-Write grant for
+//	                           each gc write, for a write-auth-hardened city.
+//	                           Same contract as a gc context's grant_command
+//	                           (see grant.go). Unset: no grant is sent.
 //	TEAMS_OPENID_CONFIG_URL    Bot Framework OpenID configuration document
 //	                           (default the public Bot Framework one). Tests only.
 //	TEAMS_LOGIN_BASE           Entra token endpoint base
@@ -138,6 +147,7 @@ type config struct {
 	inboundTarget       string
 	openIDConfigURL     string
 	loginBase           string
+	grantCommand        string
 	registerOnStart     bool
 }
 
@@ -150,8 +160,8 @@ func main() {
 	if cfg.serviceSocket != "" {
 		internalDescr = "uds:" + cfg.serviceSocket
 	}
-	log.Printf("starting gc-teams-mini-adapter inbound=http:%s internal=%s gc=%s city=%s target=%s app_type=%s",
-		cfg.publicListen, internalDescr, cfg.gcAPIBase, cfg.cityName, cfg.inboundTarget, cfg.appType)
+	log.Printf("starting gc-teams-mini-adapter inbound=http:%s internal=%s gc=%s city=%s target=%s app_type=%s write_grant=%t",
+		cfg.publicListen, internalDescr, cfg.gcAPIBase, cfg.cityName, cfg.inboundTarget, cfg.appType, cfg.grantCommand != "")
 
 	verifier := newTokenVerifier(cfg.openIDConfigURL, cfg.appID)
 	{
@@ -171,6 +181,8 @@ func main() {
 
 	internalMux := http.NewServeMux()
 	internalMux.HandleFunc("POST /post-message", handlePostMessage(cfg, convs, tokens))
+	internalMux.HandleFunc("POST /publish", handlePublish(cfg, convs, tokens))
+	internalMux.HandleFunc("POST /child-conversation", handleChildConversation)
 	internalMux.HandleFunc("/healthz", handleHealthz)
 
 	publicSrv := &http.Server{
@@ -190,8 +202,8 @@ func main() {
 		if err != nil {
 			log.Fatalf("register adapter: %v", err)
 		}
-		log.Printf("registered with gc as provider=%s account=%s callback=%s/post-message",
-			cfg.provider, cfg.tenantID, cfg.internalCallbackURL)
+		log.Printf("registered with gc as provider=%s account=%s callback=%s (gc posts to %s/publish)",
+			cfg.provider, cfg.tenantID, cfg.internalCallbackURL, cfg.internalCallbackURL)
 	}
 
 	errCh := make(chan error, 2)
@@ -211,7 +223,7 @@ func main() {
 			return
 		}
 		internalSrv.Addr = cfg.internalListen
-		log.Printf("internal listener serving on %s (post-message only)", cfg.internalListen)
+		log.Printf("internal listener serving on %s (post-message, publish)", cfg.internalListen)
 		errCh <- internalSrv.ListenAndServe()
 	}()
 
@@ -263,6 +275,7 @@ func loadConfigFromEnv(getenv func(string) string) (config, error) {
 		inboundTarget:      envOr("TEAMS_MINI_INBOUND_TARGET", defaultInboundTarget),
 		openIDConfigURL:    envOr("TEAMS_OPENID_CONFIG_URL", defaultOpenIDConfigURL),
 		loginBase:          strings.TrimRight(envOr("TEAMS_LOGIN_BASE", defaultLoginBase), "/"),
+		grantCommand:       strings.TrimSpace(getenv("TEAMS_MINI_GRANT_COMMAND")),
 		registerOnStart:    envOr("REGISTER_ON_START", "true") == "true",
 	}
 
@@ -633,11 +646,12 @@ func teamsKind(conversationType string) string {
 // --- gc extmsg wire types (mirrored, wire-compatible only) ----------------
 
 type conversationRef struct {
-	ScopeID        string `json:"scope_id"`
-	Provider       string `json:"provider"`
-	AccountID      string `json:"account_id"`
-	ConversationID string `json:"conversation_id"`
-	Kind           string `json:"kind"`
+	ScopeID              string `json:"scope_id"`
+	Provider             string `json:"provider"`
+	AccountID            string `json:"account_id"`
+	ConversationID       string `json:"conversation_id"`
+	ParentConversationID string `json:"parent_conversation_id,omitempty"`
+	Kind                 string `json:"kind"`
 }
 
 type externalActor struct {
@@ -678,7 +692,7 @@ func postInbound(ctx context.Context, cfg config, msg externalInboundMessage) er
 		return err
 	}
 	target := fmt.Sprintf("%s/v0/city/%s/extmsg/inbound", cfg.gcAPIBase, url.PathEscape(cfg.cityName))
-	if err := postJSON(ctx, target, body); err != nil {
+	if err := postJSON(ctx, cfg, target, body); err != nil {
 		return fmt.Errorf("post inbound: %w", err)
 	}
 	return nil
@@ -702,19 +716,29 @@ func registerAdapter(ctx context.Context, cfg config) error {
 		return err
 	}
 	target := fmt.Sprintf("%s/v0/city/%s/extmsg/adapters", cfg.gcAPIBase, url.PathEscape(cfg.cityName))
-	return postJSON(ctx, target, body)
+	return postJSON(ctx, cfg, target, body)
 }
 
 // postJSON POSTs a JSON body to a gc API endpoint and treats any >=400
 // status as an error, surfacing the response body for diagnostics. ctx
-// bounds the call so callers can enforce a timeout.
-func postJSON(ctx context.Context, target string, body []byte) error {
+// bounds the call (grant minting included) so callers can enforce a
+// timeout. With a grant command configured, the request carries a fresh
+// X-GC-City-Write grant bound to exactly this method, path and body.
+func postJSON(ctx context.Context, cfg config, target string, body []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-GC-Request", "gc-teams-mini-adapter")
+	if cfg.grantCommand != "" {
+		info := newGrantInfo(cfg.cityName, req.Method, req.URL.Path, req.URL.RawQuery, body)
+		grant, err := mintGrant(ctx, cfg.grantCommand, info)
+		if err != nil {
+			return fmt.Errorf("mint city-write grant: %w", err)
+		}
+		req.Header.Set(grantHeader, grant)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
@@ -797,6 +821,153 @@ func handlePostMessage(cfg config, convs *conversationTable, tokens *tokenSource
 	}
 }
 
+// --- outbound: gc's extmsg /publish callback --------------------------------
+
+// publishRequest is what gc's HTTP adapter POSTs to <callback>/publish when
+// it sends a message through this adapter (extmsg.PublishRequest on the
+// wire).
+type publishRequest struct {
+	Conversation     conversationRef `json:"conversation"`
+	Text             string          `json:"text"`
+	ReplyToMessageID string          `json:"reply_to_message_id,omitempty"`
+}
+
+// publishReceipt is the /publish answer gc reads back. A publish that fails
+// still answers 200, with delivered=false and a failure kind telling gc
+// whether a retry can help.
+type publishReceipt struct {
+	MessageID    string          `json:"message_id,omitempty"`
+	Conversation conversationRef `json:"conversation"`
+	Delivered    bool            `json:"delivered"`
+	FailureKind  string          `json:"failure_kind,omitempty"`
+}
+
+// Failure kinds gc's extmsg layer understands.
+const (
+	failureTransient   = "transient"
+	failureRateLimited = "rate_limited"
+	failurePermanent   = "permanent"
+	failureAuth        = "auth"
+	failureNotFound    = "not_found"
+)
+
+func handlePublish(cfg config, convs *conversationTable, tokens *tokenSource) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req publishRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, maxInboundBody)).Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("decode: %v", err))
+			return
+		}
+		conv := req.Conversation
+		receipt := publishReceipt{Conversation: conv}
+		fail := func(kind, why string) {
+			log.Printf("publish: conv=%s not delivered (%s): %s", conv.ConversationID, kind, why)
+			receipt.FailureKind = kind
+			writePublishReceipt(w, receipt)
+		}
+		switch {
+		case conv.Provider != "" && conv.Provider != cfg.provider:
+			fail(failurePermanent, fmt.Sprintf("provider %q is not %q", conv.Provider, cfg.provider))
+			return
+		case conv.AccountID != "" && conv.AccountID != cfg.tenantID:
+			fail(failurePermanent, fmt.Sprintf("account %q is not this adapter's tenant", conv.AccountID))
+			return
+		case strings.TrimSpace(conv.ConversationID) == "":
+			fail(failurePermanent, "conversation_id is required")
+			return
+		case strings.TrimSpace(req.Text) == "":
+			fail(failurePermanent, "text is required")
+			return
+		case len(req.Text) > teamsMaxMessageLength:
+			fail(failurePermanent, fmt.Sprintf("text exceeds %d characters", teamsMaxMessageLength))
+			return
+		}
+		serviceURL, ok := convs.lookup(conv.ConversationID, "")
+		if !ok {
+			fail(failurePermanent, "no serviceUrl known for this conversation since start; set TEAMS_SERVICE_URL")
+			return
+		}
+		token, err := tokens.get(r.Context())
+		if err != nil {
+			kind := failureTransient
+			var te *tokenError
+			if errors.As(err, &te) && te.status >= 400 && te.status < 500 {
+				kind = failureAuth
+			}
+			fail(kind, err.Error())
+			return
+		}
+		id, err := postToTeams(r.Context(), serviceURL, token, cfg.appID, postMessageReq{
+			Conversation: conv.ConversationID,
+			Text:         req.Text,
+			ReplyTo:      req.ReplyToMessageID,
+		})
+		if err != nil {
+			fail(publishFailureKind(err), err.Error())
+			return
+		}
+		receipt.MessageID = id
+		receipt.Delivered = true
+		writePublishReceipt(w, receipt)
+	}
+}
+
+// publishFailureKind maps a failed post to gc's failure kinds, using the
+// same status mapping gc applies to an adapter's own error statuses. A
+// failure with no HTTP status (network, timeout) is transient.
+func publishFailureKind(err error) string {
+	var bf *botFrameworkError
+	if !errors.As(err, &bf) {
+		return failureTransient
+	}
+	switch {
+	case bf.status == http.StatusUnauthorized || bf.status == http.StatusForbidden:
+		return failureAuth
+	case bf.status == http.StatusNotFound:
+		return failureNotFound
+	case bf.status == http.StatusTooManyRequests:
+		return failureRateLimited
+	case bf.status >= 400 && bf.status < 500:
+		return failurePermanent
+	default:
+		return failureTransient
+	}
+}
+
+func writePublishReceipt(w http.ResponseWriter, receipt publishReceipt) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(receipt)
+}
+
+// handleChildConversation answers gc's child-conversation callback. Tier 1
+// does not open threads on gc's behalf (it registers with
+// SupportsChildConversations=false), so it says so with a 501 instead of a
+// 404 that reads like a misrouted callback.
+func handleChildConversation(w http.ResponseWriter, _ *http.Request) {
+	writeJSONError(w, http.StatusNotImplemented, "teams-mini does not create child conversations")
+}
+
+// botFrameworkError is a non-2xx answer from the Bot Framework, typed so
+// /publish can tell gc whether a retry can help.
+type botFrameworkError struct {
+	status int
+	body   string
+}
+
+func (e *botFrameworkError) Error() string {
+	return fmt.Sprintf("bot framework http %d: %s", e.status, e.body)
+}
+
+// tokenError is a non-2xx answer from the Entra token endpoint.
+type tokenError struct {
+	status int
+	msg    string
+}
+
+func (e *tokenError) Error() string {
+	return fmt.Sprintf("token request http %d: %s", e.status, e.msg)
+}
+
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -847,7 +1018,7 @@ func postToTeams(ctx context.Context, serviceURL, token, appID string, req postM
 		return "", fmt.Errorf("read bot framework response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("bot framework http %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return "", &botFrameworkError{status: resp.StatusCode, body: strings.TrimSpace(string(respBody))}
 	}
 	var rr resourceResponse
 	if len(respBody) > 0 {
@@ -923,7 +1094,7 @@ func (s *tokenSource) get(ctx context.Context) (string, error) {
 		if msg == "" {
 			msg = strings.TrimSpace(string(body))
 		}
-		return "", fmt.Errorf("token request http %d: %s", resp.StatusCode, msg)
+		return "", &tokenError{status: resp.StatusCode, msg: msg}
 	}
 	s.token = tr.AccessToken
 	s.expiry = s.now().Add(time.Duration(tr.ExpiresIn) * time.Second)

@@ -6,8 +6,8 @@ session. Reply back with one verb.
 
 teams-mini is the Teams counterpart of [slack-mini](../slack-mini): the
 smallest surface that gets a human talking to gc over Teams. It ships a small
-two-file adapter and one outbound verb. No conversation bindings, no
-per-session identity, no multi-rig routing.
+adapter and one outbound verb. No conversation bindings, no per-session
+identity, no multi-rig routing.
 
 ## What you get
 
@@ -15,6 +15,8 @@ per-session identity, no multi-rig routing.
   or personal chat with the bot → delivered to your gc mayor session.
 - **Outbound:** `gc teams-mini post-message --conversation <id> --text "…"` →
   posts into that conversation, optionally as a reply to a specific message.
+  gc can also send through the adapter itself: it answers gc's extmsg
+  `/publish` callback.
 
 ## How it reaches you
 
@@ -123,6 +125,34 @@ European tenants `https://smba.trafficmanager.net/emea/`, for the Americas
 `https://smba.trafficmanager.net/amer/`; the exact value is in any inbound
 activity's `serviceUrl`).
 
+## Running on a hardened city
+
+If your city's gc API requires an `X-GC-City-Write` grant on every write
+(write-auth), the adapter's two writes to gc, registering itself and
+delivering each message, need one too. Give the adapter the same grant
+command your gc context uses:
+
+```sh
+TEAMS_MINI_GRANT_COMMAND="gc-write-mint --kid k1 --key /path/to/city.ed25519 --city <your-city-name>"
+```
+
+It runs once per gc write with the same contract as a context's
+`grant_command`: the request binding arrives as JSON in `GC_GRANT_INFO` and
+the command prints the grant. Any command that honours that contract works,
+including one that asks your own signing service. Without the variable no
+grant is sent, which is what a city without write-auth expects.
+
+A hardened city also refuses writes through `/svc/…`, which is how the pack
+normally reaches the adapter. Until gc offers a way through, run the adapter
+outside gc's service supervisor (unset `GC_SERVICE_SOCKET`) so it listens on
+`LISTEN_INTERNAL` (default `127.0.0.1:8778`). It then registers that address
+as its callback, gc calls it there directly, and the reply verb can be
+pointed at it:
+
+```sh
+TEAMS_MINI_ADAPTER_URL=http://127.0.0.1:8778/post-message
+```
+
 ## Things that will not work, so you don't lose an hour on them
 
 - **The Bot Framework Emulator.** It signs requests with a different issuer,
@@ -163,6 +193,7 @@ host you control (Funnel is), not a plain-http hop across a network you don't.
 | `TEAMS_APP_TYPE` | no | `multi-tenant` (default) or `single-tenant` |
 | `TEAMS_SERVICE_URL` | no | Fallback service URL for conversations not seen since start |
 | `TEAMS_MINI_INBOUND_TARGET` | no | Session handle inbound mentions address (default `mayor`) |
+| `TEAMS_MINI_GRANT_COMMAND` | no | Command that mints an `X-GC-City-Write` grant per gc write, for a hardened city |
 | `LISTEN_PUBLIC` | no | Public bind for `/api/messages` (default `0.0.0.0:8777`) |
 | `LISTEN_INTERNAL` | no | Internal bind when not run as a gc service (default `127.0.0.1:8778`) |
 | `ADAPTER_PROVIDER` | no | extmsg provider name (default `teams`) |
@@ -176,5 +207,6 @@ cd adapter && go test ./...
 
 The adapter has no dependencies outside the Go standard library. Tests cover
 token verification (including key rollover and tampering), activity
-filtering, the bridge into gc, and the outbound post against a fake Bot
+filtering, the bridge into gc, write grants (with request digests pinned to
+gc's own), the `/publish` callback, and the outbound post against a fake Bot
 Framework. They do not exercise a live Teams tenant.

@@ -13,8 +13,9 @@ in Teams.
 
 ### Added
 
-- Two-file Teams adapter (`adapter/main.go`, `adapter/auth.go`; module
-  `github.com/gastownhall/gc-teams-mini-adapter`, standard library only):
+- Teams adapter (`adapter/main.go`, `adapter/auth.go`, `adapter/grant.go`;
+  module `github.com/gastownhall/gc-teams-mini-adapter`, standard library
+  only):
   - Public Bot Framework messaging endpoint at `/api/messages`. Every
     request's bearer JWT is verified: RS256 signature against the JWKS named
     by the Bot Framework OpenID configuration, issuer, audience (the app
@@ -39,6 +40,15 @@ in Teams.
     activities, with `TEAMS_SERVICE_URL` and a per-call `service_url` as
     fallbacks. Nothing is written to disk.
   - Self-registers as an extmsg adapter on start (`REGISTER_ON_START`).
+  - Serves gc's extmsg callback: `/publish` posts gc-initiated messages to
+    Teams and answers with a receipt whose failure kind (auth, not_found,
+    rate_limited, permanent, transient) tells gc whether to retry;
+    `/child-conversation` answers 501, since this tier opens no threads. The
+    start-up log names the callback base gc actually calls.
+  - Write-auth-hardened cities: `TEAMS_MINI_GRANT_COMMAND` mints a fresh
+    `X-GC-City-Write` grant for every gc write, using the same exec contract
+    as a gc context's `grant_command` (`GC_GRANT_INFO`). Unset, nothing
+    changes.
 - `gc teams-mini post-message` verb, a bash wrapper
   (`commands/post-message.sh`) that relays to the adapter through gc's
   `/svc/teams-mini` reverse proxy.

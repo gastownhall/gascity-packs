@@ -11,7 +11,8 @@
 #     dependencies outside the Go standard library). A Bot Framework inbound
 #     receiver + outbound publisher. The [[service]] block below has gc
 #     supervise it as a proxy_process. It binds a Unix domain socket at
-#     $GC_SERVICE_SOCKET for /post-message + /healthz, and a public TCP port
+#     $GC_SERVICE_SOCKET for /post-message, gc's /publish callback and
+#     /healthz, and a public TCP port
 #     (LISTEN_PUBLIC, default 0.0.0.0:8777) for /api/messages, the Bot
 #     Framework messaging endpoint. Terminate TLS in front of it (e.g.
 #     Tailscale Funnel) and register the public URL on the Azure Bot.
