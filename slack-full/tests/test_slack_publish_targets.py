@@ -18,6 +18,7 @@ import argparse
 import io
 import json
 import pathlib
+import re
 import sys
 import types
 import urllib.error
@@ -141,7 +142,7 @@ def test_multiple_targets_refuse_and_list_every_conversation(monkeypatch, mods):
     message = str(refused.value)
     assert "3 publish targets" in message
     assert "refusing to pick one" in message
-    assert "--conversation-id" in message
+    assert "re-run this command with --conversation-id <id>" in message
     for line in ("CAAA (kind=room, route=group)", "DBBB (kind=dm, route=binding)",
                  "CCCC (kind=room, route=group)"):
         assert line in message
@@ -347,3 +348,200 @@ def test_reply_current_404_fallback_resolves_as_before(monkeypatch, mods):
             "conversation_id": "CLEGACY", "kind": "room"}}]}])
     conv = mods.reply._resolve_conversation(make_args(), "seat")
     assert conv["conversation_id"] == "CLEGACY" and conv["kind"] == "room"
+
+
+# --- explicit --conversation-id on publish and upload (ruling #3) -----------
+#
+# The flag is the way through the multi-target refusal. It must name one of the
+# session's publish targets (on a 404 gc: one of its active /bindings
+# conversations) or it is refused with the allowed ones listed. gc's send check
+# stays the real authority; this is fail-closed UX.
+
+def lookup(common, conversation_id):
+    return common.look_up_binding("seat", conversation_id=conversation_id)
+
+
+def test_flag_picks_one_among_several_targets(monkeypatch, mods):
+    calls = serve(monkeypatch, mods.common, [MULTI])
+    assert lookup(mods.common, "DBBB") == MULTI["items"][1]["Conversation"]
+    assert len(calls) == 1
+    serve(monkeypatch, mods.common, [MULTI])
+    assert lookup(mods.common, "CCCC") == MULTI["items"][2]["Conversation"]
+
+
+def test_flag_names_the_only_target(monkeypatch, mods):
+    serve(monkeypatch, mods.common, [targets(target("CROOM"))])
+    assert lookup(mods.common, "CROOM") == target("CROOM")["Conversation"]
+
+
+@pytest.mark.parametrize("body", [MULTI, targets(target("CAAA")), targets()],
+                         ids=["several", "one", "none"])
+def test_flag_naming_a_non_target_refuses_and_lists_the_allowed(monkeypatch, mods, body):
+    calls = serve(monkeypatch, mods.common, [body])
+    with pytest.raises(SystemExit) as refused:
+        lookup(mods.common, "CNOPE")
+    message = str(refused.value)
+    assert "--conversation-id 'CNOPE' is not a publish target of session 'seat'" in message
+    for item in body["items"]:
+        conv = item["Conversation"]
+        assert f"{conv['conversation_id']} (kind={conv['kind']}, route={item['Route']})" in message
+    if not body["items"]:
+        assert "(none)" in message
+    assert len(calls) == 1  # validated against the one listing, nothing else
+
+
+@pytest.mark.parametrize("wrong", ["caaa", "CAA", "CAAAX", " ", "C"])
+def test_flag_must_match_exactly(monkeypatch, mods, wrong):
+    serve(monkeypatch, mods.common, [targets(target("CAAA"))])
+    if not wrong.strip():
+        # whitespace only is no flag at all: the one target is simply used
+        assert lookup(mods.common, wrong) == target("CAAA")["Conversation"]
+        return
+    with pytest.raises(SystemExit):
+        lookup(mods.common, wrong)
+
+
+def test_flag_value_is_stripped(monkeypatch, mods):
+    serve(monkeypatch, mods.common, [MULTI])
+    assert lookup(mods.common, "  DBBB \n") == MULTI["items"][1]["Conversation"]
+
+
+@pytest.mark.parametrize("failure", [403, 500, urllib.error.URLError("network down")])
+def test_flag_does_not_make_a_failure_fall_back(monkeypatch, mods, failure):
+    calls = serve(monkeypatch, mods.common, [failure])
+    with pytest.raises(mods.common.GCAPIError):
+        lookup(mods.common, "CAAA")
+    assert len(calls) == 1
+
+
+# On a gc that 404s publish-targets the allowed set is its active bindings.
+
+def binding(conversation_id, status="active", kind="room"):
+    return {"Status": status, "Conversation": {
+        "scope_id": "test-city", "provider": "slack", "account_id": "T0TESTWS",
+        "conversation_id": conversation_id, "kind": kind}}
+
+
+LEGACY = {"items": [binding("DDM", kind="dm"), binding("CGONE", "closed"),
+                    binding("CROOM")]}
+
+
+@pytest.mark.parametrize("wanted", ["DDM", "CROOM"])
+def test_404_flag_picks_among_all_active_bindings(monkeypatch, mods, wanted):
+    """Not only the most recent one: the DM is picked although CROOM is newer."""
+    calls = serve(monkeypatch, mods.common, [404, LEGACY])
+    assert lookup(mods.common, wanted)["conversation_id"] == wanted
+    assert len(calls) == 2
+    assert calls[1] == ("http://127.0.0.1:8372/v0/city/test-city/extmsg/bindings"
+                        "?session_id=seat")
+
+
+def test_404_flag_refuses_a_closed_or_unknown_binding_and_lists_active_ones(monkeypatch, mods):
+    for wanted in ("CGONE", "CNOPE"):
+        serve(monkeypatch, mods.common, [404, LEGACY])
+        with pytest.raises(SystemExit) as refused:
+            lookup(mods.common, wanted)
+        message = str(refused.value)
+        assert f"--conversation-id {wanted!r} is not a publish target" in message
+        assert "CROOM (kind=room)" in message and "DDM (kind=dm)" in message
+        assert "CGONE (" not in message.replace(f"--conversation-id {wanted!r}", "")
+
+
+def test_404_flag_with_no_active_binding_refuses(monkeypatch, mods):
+    serve(monkeypatch, mods.common, [404, {"items": [binding("CGONE", "closed")]}])
+    with pytest.raises(SystemExit) as refused:
+        lookup(mods.common, "CGONE")
+    assert "(none)" in str(refused.value)
+
+
+def test_404_without_the_flag_is_still_todays_pick(monkeypatch, mods):
+    serve(monkeypatch, mods.common, [404, LEGACY])
+    assert mods.common.look_up_binding("seat") == binding("CROOM")["Conversation"]
+
+
+# publish and upload: same flag, same help text, same behaviour -------------
+
+def route(monkeypatch, common, listing):
+    """Serve publish-targets and record what gc is asked to send."""
+    sent = []
+
+    def fake_request(method, url, body=None, *, csrf=True, timeout=30.0):
+        if method == "GET" and "/extmsg/publish-targets" in url:
+            return listing
+        sent.append((method, url.rsplit("/", 1)[-1], body))
+        return {"Receipt": {"Delivered": True, "MessageID": "1.1", "FileID": "F1"}}
+
+    monkeypatch.setattr(common, "_request", fake_request)
+    return sent
+
+
+def run_publish(mods, *flag):
+    return mods.publish.main(["--session", "seat", "--body", "hi", *flag])
+
+
+def run_upload(mods, tmp_path, *flag):
+    f = tmp_path / "report.txt"
+    f.write_text("payload", encoding="utf-8")
+    return mods.upload.main(["--file", str(f), "--session", "seat", *flag])
+
+
+CALLERS = [
+    pytest.param(lambda mods, tmp_path, *f: run_publish(mods, *f), "outbound", id="publish"),
+    pytest.param(lambda mods, tmp_path, *f: run_upload(mods, tmp_path, *f), "outbound-file", id="upload"),
+]
+
+
+@pytest.mark.parametrize("run,endpoint", CALLERS)
+def test_flag_publishes_into_the_chosen_target(monkeypatch, mods, tmp_path, capsys, run, endpoint):
+    sent = route(monkeypatch, mods.common, MULTI)
+    assert run(mods, tmp_path, "--conversation-id", "DBBB") == 0
+    (method, last, body), = sent
+    assert (method, last) == ("POST", endpoint)
+    # the chosen target's own envelope, kind included, not a guess
+    assert body["conversation"] == {
+        "scope_id": "test-city", "provider": "slack", "account_id": "T0TESTWS",
+        "conversation_id": "DBBB", "kind": "dm"}
+
+
+@pytest.mark.parametrize("run,endpoint", CALLERS)
+def test_no_flag_with_several_targets_refuses_and_sends_nothing(monkeypatch, mods, tmp_path, run, endpoint):
+    sent = route(monkeypatch, mods.common, MULTI)
+    with pytest.raises(SystemExit) as refused:
+        run(mods, tmp_path)
+    assert "re-run this command with --conversation-id <id>" in str(refused.value)
+    assert sent == []
+
+
+@pytest.mark.parametrize("run,endpoint", CALLERS)
+def test_flag_naming_a_non_target_refuses_and_sends_nothing(monkeypatch, mods, tmp_path, run, endpoint):
+    sent = route(monkeypatch, mods.common, MULTI)
+    with pytest.raises(SystemExit) as refused:
+        run(mods, tmp_path, "--conversation-id", "CNOPE")
+    message = str(refused.value)
+    assert "is not a publish target" in message
+    assert "CAAA" in message and "DBBB" in message and "CCCC" in message
+    assert sent == []
+
+
+@pytest.mark.parametrize("run,endpoint", CALLERS)
+def test_no_flag_with_one_target_is_unchanged(monkeypatch, mods, tmp_path, run, endpoint):
+    sent = route(monkeypatch, mods.common, targets(target("CROOM")))
+    assert run(mods, tmp_path) == 0
+    assert sent[0][2]["conversation"]["conversation_id"] == "CROOM"
+
+
+def option_help(module, capsys):
+    """The option's own entry in --help (not its mention in the usage line)."""
+    with pytest.raises(SystemExit):
+        module.main(["--help"])
+    out = capsys.readouterr().out
+    entry = re.search(r"^ +--conversation-id CONVERSATION_ID\b(.*?)(?=^ +-|\Z)",
+                      out, re.S | re.M)
+    assert entry, out
+    return " ".join(("--conversation-id CONVERSATION_ID" + entry.group(1)).split())
+
+
+def test_flag_spelling_and_help_text_match_reply_current(mods, capsys):
+    expected = "--conversation-id CONVERSATION_ID Override Slack channel/DM id"
+    for module in (mods.reply, mods.publish, mods.upload):
+        assert option_help(module, capsys) == expected
