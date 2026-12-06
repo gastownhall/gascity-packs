@@ -901,10 +901,23 @@ def upload_via_adapter(
 
 
 def look_up_binding(session_id: str) -> dict[str, Any] | None:
-    """Resolve a session's most recent active extmsg binding."""
-    res = gc_get(f"/extmsg/bindings?session_id={session_id}")
-    items = res.get("items", [])
-    for entry in reversed(items):
-        if entry.get("Status") == "active":
-            return entry.get("Conversation") or {}
-    return None
+    """Resolve a publishable conversation for a session."""
+    query = urllib.parse.urlencode({"session_id": session_id})
+    try:
+        res = gc_get(f"/extmsg/publish-targets?{query}")
+    except GCAPIError as exc:
+        # Remove this compatibility path after the city gc swap supplies
+        # publish-targets. Only an HTTP 404 means the old endpoint is needed.
+        cause = exc.__cause__
+        if not isinstance(cause, urllib.error.HTTPError) or cause.code != 404:
+            raise
+        res = gc_get(f"/extmsg/bindings?{query}")
+        for entry in reversed(res.get("items") or []):
+            if entry.get("Status") == "active":
+                return entry.get("Conversation") or {}
+        return None
+
+    # PublishTarget has Conversation but no Status; the server only returns
+    # publishable targets, sorted by conversation rather than by recency.
+    items = res.get("items") or []
+    return (items[-1].get("Conversation") or {}) if items else None
