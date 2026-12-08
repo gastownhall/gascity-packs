@@ -20,8 +20,8 @@ Your claimed bead description tells you which mode to run:
   conditional CE reviewers apply, and write the reviewer selection manifest.
 - Conditional gate mode: read that manifest for one conditional reviewer. If
   the reviewer was selected, close only the gate bead. If it was skipped, write
-  that lane's no-op artifact, close the paired reviewer bead as passed, then
-  close the gate bead.
+  that lane's no-op artifact, force-close the paired reviewer bead as skipped,
+  then close the gate bead.
 
 Do not invoke provider-native subagents, slash commands, task tools, or the
 upstream plugin runtime. Gas City graph lanes are the delegation mechanism.
@@ -151,8 +151,12 @@ If `ce.review_key` is skipped:
    template name, and do not pass an empty id.
 3. Write the lane artifact to
    `<artifact root>/code-review/<ce.review_artifact_name>`.
-4. Update and close the paired reviewer bead with pass metadata.
-5. Update and close the gate bead with pass metadata.
+4. Update the paired reviewer bead with the skip metadata below, then close it
+   with `gc bd close --force <paired reviewer id> --reason 'conditional
+   reviewer skipped'`. The reviewer is still blocked by this gate's scope
+   check, which closes only after the gate does, so an unforced close is
+   refused. Use `--force` only on the paired reviewer bead.
+5. Update and close the gate bead with pass metadata, without `--force`.
 6. Read both beads back and confirm both are closed.
 
 The no-op lane artifact should be concise:
@@ -168,7 +172,7 @@ reason: <reason from reviewer-selection.json>
 
 Use these metadata keys for the paired reviewer bead:
 
-- `gc.outcome=pass`
+- `gc.outcome=skipped`
 - `code_review.review_verdict=approve`
 - `code_review.lane_report_path=<no-op artifact path>`
 - `code_review.gate_decision=skipped`
