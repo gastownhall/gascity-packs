@@ -4250,6 +4250,36 @@ class FormulaAssetTests(unittest.TestCase):
             create_beads.index("gc.github.create_beads_gate=waiting-human"),
         )
 
+    def test_github_issue_fix_plan_digest_binding_documented_for_overrides(self) -> None:
+        root = pathlib.Path(__file__).resolve().parents[1]
+        apply_step = (
+            root
+            / "assets"
+            / "workflows"
+            / "github-issue-fix-design-review-work"
+            / "{target}.apply-design-review-findings.md"
+        ).read_text(encoding="utf-8")
+        apply_normalized = " ".join(apply_step.split())
+        for fragment in (
+            "Never write `gc.github.implementation_plan_gate*`",
+            "`gc.github.implementation_plan_approved_digest`",
+            "`gc.github.implementation_plan_approved_by`",
+            "cannot approve its own edits",
+        ):
+            with self.subTest(step="apply-design-review-findings", fragment=fragment):
+                self.assertIn(fragment, apply_normalized)
+
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        for heading in ("### Implementation Plan", "### Create Beads"):
+            start = readme.index(heading + "\n")
+            end = readme.find("\n### ", start + len(heading))
+            section = readme[start : end if end != -1 else len(readme)]
+            for fragment in ("approval_digest.py", "gc.github.implementation_plan_approved_digest"):
+                with self.subTest(section=heading, fragment=fragment):
+                    self.assertIn(fragment, section)
+        override_contract = readme[readme.index("## Stable Workflow Override Interface") : readme.index("### GitHub Issue Triage")]
+        self.assertIn("gc.github.implementation_plan_approved_by", override_contract)
+
     def test_github_issue_fix_reviews_implementation_plan_without_design_alias_step(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[1]
         data = resolve_formula(root, "github-issue-fix")
