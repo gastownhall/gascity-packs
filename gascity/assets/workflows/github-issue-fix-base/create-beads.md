@@ -90,6 +90,14 @@ no beads.
 - Silence, idle, detach, or restart: keep waiting. Plan drift alone never
   fails this step.
 
+**Step 3 — autonomous or headless and not bound.** Never wait on a human in
+these modes. If the check reported `status` is `approved`, record
+`gc.github.implementation_plan_approved_digest=<current digest reported by the check>`
+and `gc.github.implementation_plan_approved_by=autonomous` on the workflow
+root and proceed: the design-review loop's approval is the authority in these
+modes, and the consumed revision is now recorded. Otherwise stop blocked with
+`gc.blocked_reason=implementation-plan-not-approved` on the workflow root.
+
 In `interactive` mode, use the passive wait + mail human gate pattern after
 writing `tasks.md` and before creating beads or starting the implementation
 convoy. This is not a timeout-driven task.

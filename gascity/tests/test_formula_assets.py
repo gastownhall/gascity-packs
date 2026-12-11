@@ -4254,6 +4254,23 @@ class FormulaAssetTests(unittest.TestCase):
             text.index("gc.github.create_beads_gate=waiting-human"),
         )
 
+    def test_create_beads_autonomous_unbound_plan_records_or_blocks(self) -> None:
+        root = pathlib.Path(__file__).resolve().parents[1]
+        text = (
+            root / "assets" / "workflows" / "github-issue-fix-base" / "create-beads.md"
+        ).read_text()
+        normalized = " ".join(text.split())
+
+        self.assertIn("gc.github.implementation_plan_approved_by=autonomous", text)
+        self.assertIn("gc.blocked_reason=implementation-plan-not-approved", text)
+        self.assertIn("Never wait on a human", normalized)
+        # the recorded digest is the revision actually consumed
+        self.assertIn(
+            "If the check reported `status` is `approved`, record "
+            "`gc.github.implementation_plan_approved_digest=<current digest reported by the check>`",
+            normalized,
+        )
+
     def test_layered_github_issue_overrides_preserve_catalog_and_resolve(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:
