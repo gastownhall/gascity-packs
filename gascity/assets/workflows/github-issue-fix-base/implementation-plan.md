@@ -30,6 +30,7 @@ writing the implementation plan artifact. This is not a timeout-driven task.
 1. Before waiting, update workflow root metadata with:
    - `gc.github.implementation_plan_gate=waiting-human`
    - `gc.github.implementation_plan_gate_bead_id=<this bead id>`
+   - `gc.github.implementation_plan_gate_digest=<digest of the plan just written, from {{pack_root}}/assets/scripts/approval_digest.py digest <gc.github.implementation_plan_path>>`
    - preserve any existing `gc.github.implementation_plan_gate_mail_sent=true`
 2. Park the current session so idle handling does not recycle it while the
    human decides:
@@ -49,7 +50,8 @@ writing the implementation plan artifact. This is not a timeout-driven task.
    ```
 3. If workflow root metadata does not already have
    `gc.github.implementation_plan_gate_mail_sent=true`, send exactly one mail
-   with `gc mail send human ...`. Include the implementation plan path,
+   with `gc mail send human ...`. Include the implementation plan path, the
+   current `gc.github.implementation_plan_gate_digest` value being approved,
    workflow root id, this bead id, GitHub issue URL, and requested response
    options: approve, request changes, or reject. After sending, update workflow
    root metadata with `gc.github.implementation_plan_gate_mail_sent=true` and
@@ -60,6 +62,21 @@ writing the implementation plan artifact. This is not a timeout-driven task.
    waiting from this gate.
 
 Use `gc.github.implementation_plan_gate=approved` only after explicit human
-approval. Use `revision_requested` when the plan must be revised before
-downstream design review. Close fail only for explicit rejection or abort, not
-for silence.
+approval. On approval, run
+`{{pack_root}}/assets/scripts/approval_digest.py check <gc.github.implementation_plan_path> --approved <gc.github.implementation_plan_gate_digest>`:
+if it exits 0, set the plan front matter `status: approved` (a `status`
+change alone never changes the digest), write one workflow root update with
+`gc.github.implementation_plan_gate=approved`,
+`gc.github.implementation_plan_approved_digest=<gc.github.implementation_plan_gate_digest>`
+and `gc.github.implementation_plan_approved_by=human`, then close pass. If it
+exits 1, the plan changed after the human was shown its digest: recompute
+`gc.github.implementation_plan_gate_digest` on the workflow root, re-present
+the changed plan to the human with the new digest, and keep waiting. Never
+record approval for a digest the human was not shown.
+
+Use `revision_requested` when the plan must be revised before downstream
+design review: apply the edits, recompute
+`gc.github.implementation_plan_gate_digest` in the workflow root update that
+keeps `gc.github.implementation_plan_gate=waiting-human`, and reply in the
+same session or mail thread naming the new digest. Close fail only for
+explicit rejection or abort, not for silence.

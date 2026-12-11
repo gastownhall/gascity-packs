@@ -4169,6 +4169,37 @@ class FormulaAssetTests(unittest.TestCase):
         self.assertEqual(steps["design-review"]["needs"], ["implementation-plan"])
         self.assertFalse((root / "assets" / "workflows" / "github-issue-fix-base" / "design.md").exists())
 
+    def test_implementation_plan_gate_binds_approval_to_plan_digest(self) -> None:
+        root = pathlib.Path(__file__).resolve().parents[1]
+        text = (
+            root / "assets" / "workflows" / "github-issue-fix-base" / "implementation-plan.md"
+        ).read_text()
+
+        self.assertIn("approval_digest.py digest", text)
+        for fragment in (
+            "gc.github.implementation_plan_gate_digest",
+            "gc.github.implementation_plan_approved_digest=<gc.github.implementation_plan_gate_digest>",
+            "gc.github.implementation_plan_approved_by=human",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, text)
+        # the digest is recorded while waiting; approval is recorded only after
+        # the check against the presented digest passes
+        self.assertLess(
+            text.index("approval_digest.py digest"),
+            text.index("gc.github.implementation_plan_gate=approved"),
+        )
+        self.assertLess(
+            text.index("approval_digest.py check"),
+            text.index("gc.github.implementation_plan_approved_digest"),
+        )
+        # a revision re-gates: the digest is recomputed while waiting-human is kept
+        normalized = " ".join(text.split())
+        self.assertIn("recompute", normalized)
+        self.assertIn(
+            "keeps `gc.github.implementation_plan_gate=waiting-human`", normalized
+        )
+
     def test_layered_github_issue_overrides_preserve_catalog_and_resolve(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:
