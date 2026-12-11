@@ -4158,6 +4158,36 @@ class FormulaAssetTests(unittest.TestCase):
                 with self.subTest(step=step_name, fragment=fragment):
                     self.assertIn(fragment, text)
 
+    def _github_issue_fix_plan_gate_texts(self) -> tuple[str, str]:
+        root = pathlib.Path(__file__).resolve().parents[1]
+        data = resolve_formula(root, "github-issue-fix")
+        steps = {step["id"]: step for step in data["steps"]}
+        implementation_plan = node_description(root, steps["implementation-plan"])
+        create_beads = node_description(root, steps["create-beads"])
+        return " ".join(implementation_plan.split()), " ".join(create_beads.split())
+
+    def test_github_issue_fix_plan_approval_binds_to_plan_digest(self) -> None:
+        implementation_plan, _ = self._github_issue_fix_plan_gate_texts()
+
+        for fragment in (
+            "approval_digest.py digest",
+            "approval_digest.py check",
+            "gc.github.implementation_plan_gate_digest",
+            "gc.github.implementation_plan_approved_digest",
+            "gc.github.implementation_plan_approved_by=human",
+            "gc bd update <root-bead-id> --set-metadata",
+        ):
+            with self.subTest(step="implementation-plan", fragment=fragment):
+                self.assertIn(fragment, implementation_plan)
+        self.assertLess(
+            implementation_plan.index("approval_digest.py digest"),
+            implementation_plan.index("gc session wait"),
+        )
+        self.assertLess(
+            implementation_plan.index("approval_digest.py check"),
+            implementation_plan.index("gc.github.implementation_plan_approved_by=human"),
+        )
+
     def test_github_issue_fix_reviews_implementation_plan_without_design_alias_step(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[1]
         data = resolve_formula(root, "github-issue-fix")
