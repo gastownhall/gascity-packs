@@ -4206,6 +4206,33 @@ class FormulaAssetTests(unittest.TestCase):
         self.assertLess(check_at, create_beads.index("gc.github.create_beads_gate=waiting-human"))
         self.assertLess(check_at, create_beads.index("after writing `tasks.md`"))
 
+    def test_github_issue_fix_create_beads_regates_unbound_plan_interactively(self) -> None:
+        _, create_beads = self._github_issue_fix_plan_gate_texts()
+
+        for fragment in (
+            "gc.github.implementation_plan_gate_bead_id` is this bead",
+            "gc bd update <root-bead-id> --set-metadata",
+            "gc.github.implementation_plan_gate=waiting-human",
+            "gc.github.implementation_plan_gate_bead_id=<this bead id>",
+            "gc.github.implementation_plan_gate_digest=<current>",
+            "gc.github.implementation_plan_gate_reason=<mismatch|unbound|status>",
+            "gc.github.implementation_plan_gate_mail_sent=false",
+            'WAIT_NOTE="Waiting for human re-approval of the changed GitHub issue fix plan on bead $GC_BEAD_ID."',
+            "gc.github.design_review_dir",
+            "implementation-plan.diff",
+            "gc.github.implementation_plan_approved_digest=<gc.github.implementation_plan_gate_digest>",
+            "Drift alone never fails this step",
+        ):
+            with self.subTest(step="create-beads", fragment=fragment):
+                self.assertIn(fragment, create_beads)
+        regate_at = create_beads.index("gc.github.implementation_plan_gate=waiting-human")
+        self.assertLess(regate_at, create_beads.index("gc.github.create_beads_gate=waiting-human"))
+        self.assertLess(regate_at, create_beads.index("after writing `tasks.md`"))
+        self.assertIn(
+            'WAIT_NOTE="Waiting for human approval to create GitHub issue fix beads on bead $GC_BEAD_ID."',
+            create_beads,
+        )
+
     def test_github_issue_fix_reviews_implementation_plan_without_design_alias_step(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[1]
         data = resolve_formula(root, "github-issue-fix")
