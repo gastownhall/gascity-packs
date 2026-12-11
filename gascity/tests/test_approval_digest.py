@@ -7,6 +7,7 @@ approved status flip alone never invalidates an approval (#666).
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -182,6 +183,74 @@ class DigestTests(unittest.TestCase):
                 run_cli("digest", str(lf_plan)).stdout,
                 run_cli("digest", str(crlf_plan)).stdout,
             )
+
+
+class CheckTests(unittest.TestCase):
+    def test_check_match_exits_0(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_plan(pathlib.Path(tmp), "plan.md", PLAN_DRAFT)
+            approved = digest_of(path)
+            result = run_cli("check", str(path), "--approved", approved)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["result"], "match")
+        self.assertEqual(payload["approved"], approved)
+        self.assertEqual(payload["current"], approved)
+        self.assertEqual(payload["status"], "draft")
+
+    def test_check_mismatch_exits_1_with_both_digests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            path = write_plan(directory, "plan.md", PLAN_DRAFT)
+            approved = digest_of(path)
+            changed = write_plan(
+                directory,
+                "changed.md",
+                PLAN_DRAFT.replace("Body text.", "Body text changed."),
+            )
+            current = digest_of(changed)
+            result = run_cli("check", str(changed), "--approved", approved)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["result"], "mismatch")
+        self.assertEqual(payload["approved"], approved)
+        self.assertEqual(payload["current"], current)
+
+    def test_check_empty_approved_is_unbound(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_plan(pathlib.Path(tmp), "plan.md", PLAN_DRAFT)
+            result = run_cli("check", str(path), "--approved", "")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["result"], "unbound")
+        self.assertEqual(payload["approved"], "")
+
+    def test_check_schemeless_or_uppercase_hex_is_unbound(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_plan(pathlib.Path(tmp), "plan.md", PLAN_DRAFT)
+            for value in (
+                digest_of(path).removeprefix("sha256:"),
+                "sha256:" + digest_of(path).removeprefix("sha256:").upper(),
+            ):
+                with self.subTest(approved=value):
+                    result = run_cli("check", str(path), "--approved", value)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    payload = json.loads(result.stdout)
+                    self.assertEqual(payload["result"], "unbound")
+
+    def test_check_reports_front_matter_status(self) -> None:
+        quoted = PLAN_DRAFT.replace("status: draft", 'status: "approved"')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_plan(pathlib.Path(tmp), "plan.md", quoted)
+            result = run_cli("check", str(path), "--approved", digest_of(path))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "approved")
+
+    def test_check_missing_plan_exits_2(self) -> None:
+        result = run_cli("check", "/nonexistent/plan.md", "--approved", "sha256:" + "0" * 64)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertTrue(result.stderr)
 
 
 if __name__ == "__main__":

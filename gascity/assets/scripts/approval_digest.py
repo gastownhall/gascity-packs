@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import sys
 from pathlib import Path
@@ -33,6 +34,7 @@ from pathlib import Path
 FRONT_MATTER_DELIMITER = b"---"
 STATUS_LINE_RE = re.compile(rb"\Astatus[ \t]*:")
 DIGEST_PREFIX = "sha256:"
+APPROVED_VALUE_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 
 
 def _line_content(line: bytes) -> bytes:
@@ -79,6 +81,20 @@ def digest_data(data: bytes) -> str:
     return DIGEST_PREFIX + hashlib.sha256(_strip_status_lines(data)).hexdigest()
 
 
+def front_matter_status(data: bytes) -> str:
+    """The first top-level front-matter `status` value, quotes stripped, or ''."""
+    block = _front_matter_lines(data)
+    if block is None:
+        return ""
+    for line in block[1:-1]:
+        content = _line_content(line)
+        match = STATUS_LINE_RE.match(content)
+        if match:
+            value = content[match.end() :].decode("utf-8", "replace").strip()
+            return value.strip("\"'")
+    return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -87,6 +103,16 @@ def main(argv: list[str] | None = None) -> int:
         "digest", help="print the status-insensitive sha256 digest of a plan file"
     )
     digest_parser.add_argument("path", help="path to the plan file")
+
+    check_parser = subparsers.add_parser(
+        "check", help="compare a plan file against an approved digest value"
+    )
+    check_parser.add_argument("path", help="path to the plan file")
+    check_parser.add_argument(
+        "--approved",
+        default="",
+        help="the approved digest value (sha256:<64 lowercase hex>); empty means unbound",
+    )
 
     args = parser.parse_args(argv)
 
@@ -99,6 +125,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "digest":
         print(digest_data(data))
         return 0
+
+    if args.command == "check":
+        current = digest_data(data)
+        payload = {
+            "approved": args.approved,
+            "current": current,
+            "status": front_matter_status(data),
+        }
+        if not APPROVED_VALUE_RE.match(args.approved):
+            payload["result"] = "unbound"
+            exit_code = 1
+        else:
+            payload["result"] = "match" if args.approved == current else "mismatch"
+            exit_code = 0 if payload["result"] == "match" else 1
+        print(json.dumps(payload))
+        return exit_code
+
     parser.error(f"unknown command: {args.command}")
     return 2
 
