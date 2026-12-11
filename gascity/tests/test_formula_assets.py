@@ -4226,6 +4226,34 @@ class FormulaAssetTests(unittest.TestCase):
         # an in-flight re-gate parked on this bead resumes without re-checking
         self.assertIn("without re-running the check", text)
 
+    def test_create_beads_regates_unbound_plan_interactively(self) -> None:
+        root = pathlib.Path(__file__).resolve().parents[1]
+        text = (
+            root / "assets" / "workflows" / "github-issue-fix-base" / "create-beads.md"
+        ).read_text()
+
+        for fragment in (
+            "gc.github.implementation_plan_gate_reason=<mismatch|unbound|status>",
+            "gc.github.implementation_plan_gate_mail_sent=false",
+            'WAIT_NOTE="Waiting for human re-approval of the changed GitHub issue fix plan on bead $GC_BEAD_ID."',
+            "gc.github.design_review_dir",
+            "implementation-plan.diff",
+            "apply-summary.md",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, text)
+        # one atomic root update re-opens the gate on this live bead
+        normalized = " ".join(text.split())
+        self.assertIn("in a single `gc bd update <root-bead-id> --set-metadata ...`", normalized)
+        self.assertIn("create no beads", normalized)
+        self.assertIn("Plan drift alone never fails this step", normalized)
+        # the re-gate precedes the tasks.md gate, so approval is recorded
+        # before tasks.md is written
+        self.assertLess(
+            text.index("gc.github.implementation_plan_gate_mail_sent=false"),
+            text.index("gc.github.create_beads_gate=waiting-human"),
+        )
+
     def test_layered_github_issue_overrides_preserve_catalog_and_resolve(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:

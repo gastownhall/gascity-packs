@@ -42,6 +42,54 @@ and — in `interactive` mode only — the workflow root has
 interactive re-gate (Step 2) in `interactive` mode, or at the autonomous
 handling (Step 3) in `autonomous` and `headless` modes.
 
+**Step 2 — interactive re-gate on this live bead.** Used when `interactive`
+mode is not bound: the approval is stale (`mismatch`), missing (`unbound`), or
+the plan was never approved (`status`). Do not fail the step here and create
+no beads.
+
+- Update the workflow root once, in a single
+  `gc bd update <root-bead-id> --set-metadata ...`, with:
+  - `gc.github.implementation_plan_gate=waiting-human`
+  - `gc.github.implementation_plan_gate_bead_id=<this bead id>`
+  - `gc.github.implementation_plan_gate_digest=<current digest reported by the check>`
+  - `gc.github.implementation_plan_gate_reason=<mismatch|unbound|status>`
+  - `gc.github.implementation_plan_gate_mail_sent=false`
+
+  Resetting `mail_sent` is what lets the "exactly one mail" dedupe below send
+  once for the newly presented revision.
+- Park the current session with the same
+  `gc session wait --sleep --on-beads "$GC_BEAD_ID"` block as the
+  `create_beads_gate` below, but with its own note so that gate's
+  `grep -Fq "$WAIT_NOTE"` dedupe never matches:
+  `WAIT_NOTE="Waiting for human re-approval of the changed GitHub issue fix plan on bead $GC_BEAD_ID."`
+- Mail: if workflow root metadata does not have
+  `gc.github.implementation_plan_gate_mail_sent=true`, send exactly one mail
+  with `gc mail send human ...`. Include the plan path, the approved and
+  current digests, the gate reason, workflow root id, this bead id, GitHub
+  issue URL, `gc.github.design_review_dir` (its per-attempt
+  `implementation-plan.diff` and `apply-summary.md` explain the change), and
+  requested response options: approve, request changes, or reject. After
+  sending, update workflow root metadata with
+  `gc.github.implementation_plan_gate_mail_sent=true` and
+  `gc.github.implementation_plan_gate_mail_to=human`.
+- Approve: run
+  `{{pack_root}}/assets/scripts/approval_digest.py check <gc.github.implementation_plan_path> --approved <gc.github.implementation_plan_gate_digest>`;
+  it must exit 0, otherwise recompute the digest, re-present the changed plan,
+  and keep waiting. On exit 0, set the plan front matter `status: approved`,
+  then update the workflow root once with
+  `gc.github.implementation_plan_gate=approved`,
+  `gc.github.implementation_plan_approved_digest=<gc.github.implementation_plan_gate_digest>`
+  and `gc.github.implementation_plan_approved_by=human`, and return to Step 1,
+  which now binds.
+- Request changes: apply the plan edits, recompute
+  `gc.github.implementation_plan_gate_digest` in the workflow root update that
+  keeps `gc.github.implementation_plan_gate=waiting-human`, re-present the
+  plan to the human, and keep waiting.
+- Reject or abort: close this step with `gc.outcome=fail` and
+  `gc.failure_class=hard`.
+- Silence, idle, detach, or restart: keep waiting. Plan drift alone never
+  fails this step.
+
 In `interactive` mode, use the passive wait + mail human gate pattern after
 writing `tasks.md` and before creating beads or starting the implementation
 convoy. This is not a timeout-driven task.
