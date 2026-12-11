@@ -4200,6 +4200,32 @@ class FormulaAssetTests(unittest.TestCase):
             "keeps `gc.github.implementation_plan_gate=waiting-human`", normalized
         )
 
+    def test_create_beads_checks_plan_digest_before_tasks_gate(self) -> None:
+        root = pathlib.Path(__file__).resolve().parents[1]
+        text = (
+            root / "assets" / "workflows" / "github-issue-fix-base" / "create-beads.md"
+        ).read_text()
+
+        for fragment in (
+            "approval_digest.py check",
+            "--approved",
+            "gc.github.implementation_plan_approved_digest",
+            "gc.github.implementation_plan_approved_by=human",
+            "gc.github.implementation_plan_gate=waiting-human",
+            "gc.github.implementation_plan_gate_bead_id=<this bead id>",
+            "gc.outcome=fail",
+            "gc.failure_class=hard",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, text)
+        # the plan check runs before the tasks.md gate
+        self.assertLess(
+            text.index("approval_digest.py check"),
+            text.index("gc.github.create_beads_gate=waiting-human"),
+        )
+        # an in-flight re-gate parked on this bead resumes without re-checking
+        self.assertIn("without re-running the check", text)
+
     def test_layered_github_issue_overrides_preserve_catalog_and_resolve(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:

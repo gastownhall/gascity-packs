@@ -17,6 +17,31 @@ Concrete issue-fix wrappers may override this step to delegate to
 `{{decomposition_formula}}`, but the output must still be the implementation
 convoy consumed by the selected implementation formula.
 
+Before writing `tasks.md`, bind the plan approval to the plan bytes. This plan
+check runs before `tasks.md` is written and before the `create_beads_gate`
+below; the `tasks.md` gate itself is unchanged.
+
+**Step 0 — resume.** If workflow root metadata has
+`gc.github.implementation_plan_gate=waiting-human` and
+`gc.github.implementation_plan_gate_bead_id=<this bead id>`, this bead is
+already re-gating the plan: continue at the interactive re-gate (Step 2)
+without re-running the check.
+
+**Step 1 — check.** Run:
+
+```bash
+{{pack_root}}/assets/scripts/approval_digest.py check "<gc.github.implementation_plan_path>" --approved "<gc.github.implementation_plan_approved_digest or empty>"
+```
+
+The plan is bound when the check exits 0, its reported `status` is `approved`,
+and — in `interactive` mode only — the workflow root has
+`gc.github.implementation_plan_approved_by=human`. If the check exits 2
+(missing or unreadable plan), close this step with `gc.outcome=fail` and
+`gc.failure_class=hard`. If the plan is bound, continue below with writing
+`tasks.md` and the `create_beads_gate`. If it is not bound, continue at the
+interactive re-gate (Step 2) in `interactive` mode, or at the autonomous
+handling (Step 3) in `autonomous` and `headless` modes.
+
 In `interactive` mode, use the passive wait + mail human gate pattern after
 writing `tasks.md` and before creating beads or starting the implementation
 convoy. This is not a timeout-driven task.
