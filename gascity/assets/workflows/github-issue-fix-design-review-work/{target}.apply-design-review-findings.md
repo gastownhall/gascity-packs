@@ -1,6 +1,14 @@
 
 Read the current attempt synthesis and update `gc.github.implementation_plan_path` in place.
 
+Never write root metadata `gc.github.implementation_plan_gate*`,
+`gc.github.implementation_plan_approved_digest`, or
+`gc.github.implementation_plan_approved_by`: a review cannot approve its own
+edits. Only a front-matter `status` change leaves the plan's
+`{{pack_root}}/assets/scripts/approval_digest.py` digest unchanged; any other
+edit made here is re-gated with the human by `create-beads` in `interactive`
+mode.
+
 If the global verdict is `approve`:
 - set implementation-plan front matter `status: approved`
 - add or refresh a short accepted-risks note when relevant

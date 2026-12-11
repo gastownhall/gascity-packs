@@ -382,7 +382,10 @@ contract stable:
 - GitHub issue triage reports must use `schema:
   gc.github-issue-triage-report.v1`.
 - GitHub adapter workflows must preserve the documented `gc.github.*` metadata
-  on the workflow root bead.
+  on the workflow root bead, including the implementation-plan approval
+  binding keys `gc.github.implementation_plan_gate*`,
+  `gc.github.implementation_plan_approved_digest`, and
+  `gc.github.implementation_plan_approved_by`.
 - Build and implementation workflows must not close the input convoy head unless
   the base step explicitly does so.
 - Steps that only validate context must not mutate source files.
@@ -489,6 +492,11 @@ approval lanes before closing.
 Use this when implementation plans need local architecture constraints,
 migration rules, rollout notes, or repository-specific boundaries.
 
+An override must preserve the approval digest binding: present
+`gc.github.implementation_plan_gate_digest` to the human and record
+`gc.github.implementation_plan_approved_digest` only for a digest verified
+with `assets/scripts/approval_digest.py`.
+
 Stable basic override:
 `assets/workflows/github-issue-fix-base/implementation-plan.md`
 
@@ -581,6 +589,10 @@ blocked and write the terminal notification expected by the base workflow.
 
 Use this when task breakdown needs local slicing rules, dependency conventions,
 or bead/convoy naming standards.
+
+An override must preserve the approval digest binding: verify the plan with
+`assets/scripts/approval_digest.py` against
+`gc.github.implementation_plan_approved_digest` before creating beads.
 
 Stable basic override:
 `assets/workflows/github-issue-fix-base/create-beads.md`

@@ -4271,6 +4271,44 @@ class FormulaAssetTests(unittest.TestCase):
             normalized,
         )
 
+    def test_design_review_apply_step_never_rewrites_the_approval_binding(self) -> None:
+        root = pathlib.Path(__file__).resolve().parents[1]
+        text = (
+            root
+            / "assets"
+            / "workflows"
+            / "github-issue-fix-design-review-work"
+            / "{target}.apply-design-review-findings.md"
+        ).read_text()
+        normalized = " ".join(text.split())
+
+        self.assertIn("Never write", normalized)
+        self.assertIn("a review cannot approve its own edits", normalized)
+        for key in (
+            "gc.github.implementation_plan_gate*",
+            "gc.github.implementation_plan_approved_digest",
+            "gc.github.implementation_plan_approved_by",
+        ):
+            with self.subTest(key=key):
+                self.assertIn(key, text)
+        self.assertIn("approval_digest.py", text)
+        self.assertIn("re-gated", normalized)
+        self.assertIn("`interactive`", text)
+
+    def test_readme_override_sections_document_the_digest_binding(self) -> None:
+        root = pathlib.Path(__file__).resolve().parents[1]
+        text = (root / "README.md").read_text()
+
+        for section in ("### Implementation Plan", "### Create Beads"):
+            start = text.index(section)
+            end = text.index("\n### ", start + 1)
+            section_text = text[start:end]
+            with self.subTest(section=section):
+                self.assertIn("approval_digest.py", section_text)
+                self.assertIn("gc.github.implementation_plan_approved_digest", section_text)
+        # the new keys join the documented gc.github.* metadata contract
+        self.assertIn("gc.github.implementation_plan_approved_by", text)
+
     def test_layered_github_issue_overrides_preserve_catalog_and_resolve(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:
