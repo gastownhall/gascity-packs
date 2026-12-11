@@ -109,6 +109,16 @@ is not `approved`, or `unbound` if the approval was not recorded by a human.
 - On explicit rejection or abort, close this bead with `gc.outcome=fail` and
   `gc.failure_class=hard`. Never close it for silence.
 
+In `autonomous` or `headless` mode, an unbound plan is not re-gated, because
+the design-review loop's `status: approved` is the approval authority in these
+modes. If the reported `status` is `approved`, record the revision you consume
+with one root update setting
+`gc.github.implementation_plan_approved_digest=<current>` and
+`gc.github.implementation_plan_approved_by=autonomous`, then proceed to
+decomposition. Otherwise stop blocked with
+`gc.blocked_reason=implementation-plan-not-approved` on the workflow root.
+Never wait on a human for the plan in these modes.
+
 In `interactive` mode, use the passive wait + mail human gate pattern after
 writing `tasks.md` and before creating beads or starting the implementation
 convoy. This is not a timeout-driven task.

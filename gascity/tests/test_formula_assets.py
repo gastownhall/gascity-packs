@@ -4233,6 +4233,23 @@ class FormulaAssetTests(unittest.TestCase):
             create_beads,
         )
 
+    def test_github_issue_fix_create_beads_records_consumed_plan_autonomously(self) -> None:
+        _, create_beads = self._github_issue_fix_plan_gate_texts()
+
+        for fragment in (
+            "In `autonomous` or `headless` mode, an unbound plan",
+            "gc.github.implementation_plan_approved_digest=<current>",
+            "gc.github.implementation_plan_approved_by=autonomous",
+            "gc.blocked_reason=implementation-plan-not-approved",
+            "Never wait on a human for the plan in these modes",
+        ):
+            with self.subTest(step="create-beads", fragment=fragment):
+                self.assertIn(fragment, create_beads)
+        self.assertLess(
+            create_beads.index("gc.github.implementation_plan_approved_by=autonomous"),
+            create_beads.index("gc.github.create_beads_gate=waiting-human"),
+        )
+
     def test_github_issue_fix_reviews_implementation_plan_without_design_alias_step(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[1]
         data = resolve_formula(root, "github-issue-fix")
