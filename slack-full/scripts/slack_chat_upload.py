@@ -45,8 +45,16 @@ import slack_intake_common as common
 import slack_mrkdwn
 
 
-def _resolve_conversation(session_id: str) -> dict[str, str]:
-    binding = common.look_up_binding(session_id)
+def _resolve_conversation(
+    session_id: str, conversation_id: str = ""
+) -> dict[str, str]:
+    # An explicit conversation_id must name one of the session's publish
+    # targets (look_up_binding refuses it, listing them, otherwise).
+    if (conversation_id or "").strip():
+        binding = common.look_up_binding(
+            session_id, conversation_id=conversation_id)
+    else:
+        binding = common.look_up_binding(session_id)
     if not binding:
         raise SystemExit(
             f"session {session_id!r} has no active extmsg binding; "
@@ -71,6 +79,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--session", default="",
                         help="Session id whose binding to upload into. "
                              "Defaults to the current session ($GC_SESSION_ID).")
+    parser.add_argument("--conversation-id", default="",
+                        help="Override Slack channel/DM id")
     parser.add_argument("--filename", default="",
                         help="Override the displayed filename. Defaults to "
                              "basename(--file).")
@@ -118,7 +128,7 @@ def main(argv: list[str]) -> int:
         except common.GCAPIError as exc:
             raise SystemExit(str(exc)) from exc
 
-    conv = _resolve_conversation(session_id)
+    conv = _resolve_conversation(session_id, args.conversation_id)
     if not conv.get("conversation_id"):
         raise SystemExit(
             f"session {session_id!r} binding has no conversation_id "
