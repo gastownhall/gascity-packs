@@ -4,17 +4,24 @@
 `digest <path>` prints `sha256:<64 lowercase hex>` over the file bytes with every
 top-level front-matter `status` line removed, so flipping `status: draft` to
 `status: approved` does not change the digest while any other edit does.
+
+`check <path> --approved <value>` prints one JSON object
+`{"result", "approved", "current", "status"}` and exits 0 on `match`, 1 on
+`mismatch` or `unbound` (empty or not `sha256:<64 lowercase hex>`), and 2 when
+the file cannot be read or on a usage error.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import sys
 from pathlib import Path
 
 FENCE_RE = re.compile(rb"\A---\r?\n?\Z")
 STATUS_LINE_RE = re.compile(rb"\Astatus[ \t]*:")
+DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 
 
 def _lines(data: bytes) -> list[bytes]:
@@ -47,6 +54,21 @@ def strip_status(data: bytes) -> bytes:
     return b"".join(kept)
 
 
+def front_matter_status(data: bytes) -> str:
+    """Return the first top-level front-matter `status` value, quotes stripped."""
+    lines = _lines(data)
+    end = _front_matter_end(lines)
+    if end is None:
+        return ""
+    for line in lines[1:end]:
+        if STATUS_LINE_RE.match(line):
+            value = line.split(b":", 1)[1].decode("utf-8", errors="replace").strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1].strip()
+            return value
+    return ""
+
+
 def digest_bytes(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(strip_status(data)).hexdigest()
 
@@ -67,12 +89,38 @@ def cmd_digest(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check(args: argparse.Namespace) -> int:
+    data = read_plan(args.path)
+    if data is None:
+        return 2
+    approved = args.approved
+    current = digest_bytes(data)
+    if not DIGEST_RE.match(approved):
+        result = "unbound"
+    elif approved == current:
+        result = "match"
+    else:
+        result = "mismatch"
+    payload = {
+        "result": result,
+        "approved": approved,
+        "current": current,
+        "status": front_matter_status(data),
+    }
+    print(json.dumps(payload, sort_keys=True))
+    return 0 if result == "match" else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     digest = sub.add_parser("digest", help="print the status-insensitive digest of a file")
     digest.add_argument("path")
     digest.set_defaults(func=cmd_digest)
+    check = sub.add_parser("check", help="compare a file's digest with an approved digest")
+    check.add_argument("path")
+    check.add_argument("--approved", required=True, help="approved digest (empty means unbound)")
+    check.set_defaults(func=cmd_check)
     return parser
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import os
 import pathlib
 import re
@@ -61,7 +62,7 @@ class ApprovalDigestTests(unittest.TestCase):
         return path
 
     def digest(self, data: str | bytes) -> str:
-        path = self.write("plan.md", data)
+        path = self.write("digest-input.md", data)
         result = run_cli("digest", str(path))
         self.assertEqual(result.returncode, 0, result.stderr)
         value = result.stdout.strip()
@@ -125,6 +126,73 @@ class ApprovalDigestTests(unittest.TestCase):
 
     def test_digest_missing_file_exits_2(self) -> None:
         result = run_cli("digest", str(self.tmp / "missing.md"))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertTrue(result.stderr.strip())
+
+    def check(self, path: pathlib.Path, approved: str) -> tuple[int, dict]:
+        result = run_cli("check", str(path), "--approved", approved)
+        lines = result.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 1, result.stdout)
+        payload = json.loads(lines[0])
+        self.assertEqual(set(payload), {"result", "approved", "current", "status"})
+        return result.returncode, payload
+
+    def test_check_match_exits_0(self) -> None:
+        path = self.write("plan.md", PLAN)
+        approved = self.digest(PLAN.replace("status: draft", "status: approved"))
+        code, payload = self.check(path, approved)
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["result"], "match")
+        self.assertEqual(payload["approved"], approved)
+        self.assertEqual(payload["current"], approved)
+        self.assertEqual(payload["status"], "draft")
+
+    def test_check_mismatch_exits_1_with_both_digests(self) -> None:
+        approved = self.digest(PLAN)
+        edited = PLAN.replace("approved revision.", "edited revision.")
+        current = self.digest(edited)
+        code, payload = self.check(self.write("plan.md", edited), approved)
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["result"], "mismatch")
+        self.assertEqual(payload["approved"], approved)
+        self.assertEqual(payload["current"], current)
+
+    def test_check_empty_approved_is_unbound(self) -> None:
+        path = self.write("plan.md", PLAN)
+        code, payload = self.check(path, "")
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["result"], "unbound")
+        self.assertEqual(payload["approved"], "")
+        self.assertRegex(payload["current"], DIGEST_RE)
+
+    def test_check_schemeless_or_uppercase_hex_is_unbound(self) -> None:
+        current = self.digest(PLAN)
+        hex_value = current[len("sha256:"):]
+        for approved in (hex_value, "sha256:" + hex_value.upper(), "sha1:" + hex_value, current + "0"):
+            with self.subTest(approved=approved):
+                code, payload = self.check(self.write("plan.md", PLAN), approved)
+                self.assertEqual(code, 1)
+                self.assertEqual(payload["result"], "unbound")
+                self.assertEqual(payload["current"], current)
+
+    def test_check_reports_front_matter_status(self) -> None:
+        for line, expected in (
+            ('status: "approved"', "approved"),
+            ("status: 'approved'", "approved"),
+            ("status:   approved  ", "approved"),
+        ):
+            with self.subTest(line=line):
+                path = self.write("plan.md", PLAN.replace("status: draft", line))
+                code, payload = self.check(path, self.digest(PLAN))
+                self.assertEqual(code, 0)
+                self.assertEqual(payload["status"], expected)
+        path = self.write("plan.md", PLAN.replace("status: draft\n", ""))
+        _, payload = self.check(path, self.digest(PLAN))
+        self.assertEqual(payload["status"], "")
+
+    def test_check_missing_plan_exits_2(self) -> None:
+        result = run_cli("check", str(self.tmp / "missing.md"), "--approved", "")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
         self.assertTrue(result.stderr.strip())
