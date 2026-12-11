@@ -383,6 +383,12 @@ contract stable:
   gc.github-issue-triage-report.v1`.
 - GitHub adapter workflows must preserve the documented `gc.github.*` metadata
   on the workflow root bead.
+- The `github-issue-fix` plan approval binds to a plan digest from
+  `assets/scripts/approval_digest.py`, recorded on the workflow root as
+  `gc.github.implementation_plan_gate_digest` (the revision shown to the
+  human), `gc.github.implementation_plan_approved_digest`,
+  `gc.github.implementation_plan_approved_by` (`human` or `autonomous`) and
+  `gc.github.implementation_plan_gate_reason` (why `create-beads` re-gated).
 - Build and implementation workflows must not close the input convoy head unless
   the base step explicitly does so.
 - Steps that only validate context must not mutate source files.
@@ -533,6 +539,12 @@ then synthesize one `implementation-plan.md`. The sink must still publish the
 implementation-plan path in the same workflow-root metadata used by
 `design-review` and `create-beads`.
 
+An override must preserve the digest binding: record the presented plan's
+`assets/scripts/approval_digest.py digest` in
+`gc.github.implementation_plan_gate_digest`, and after human approval write
+`gc.github.implementation_plan_approved_digest` only once
+`approval_digest.py check` matches it.
+
 ### Design Review
 
 Use this when implementation plans need stricter approval rules or a broader
@@ -621,6 +633,11 @@ approved, create the task beads and convoy, and record the created mapping. It
 must still produce the `tasks.md` shape consumed by
 `assets/scripts/create_beads_from_tasks.py` and record the created convoy
 metadata expected by downstream build dispatch.
+
+An override must preserve the digest binding: before writing `tasks.md`, run
+`assets/scripts/approval_digest.py check` on the plan against
+`gc.github.implementation_plan_approved_digest`, and re-gate (interactive) or
+record (autonomous, headless) a plan that is not bound.
 
 ### Post-Implementation Review
 
