@@ -17,6 +17,28 @@ Concrete issue-fix wrappers may override this step to delegate to
 `{{decomposition_formula}}`, but the output must still be the implementation
 convoy consumed by the selected implementation formula.
 
+Before writing `tasks.md`, and before the `tasks.md` human gate below, check
+that the implementation plan you are about to decompose is the revision that
+was approved. The design-review loop edits the plan after the
+`implementation-plan` gate, so an approval can be stale by the time this step
+runs. Run:
+
+```bash
+{{pack_root}}/assets/scripts/approval_digest.py check "<gc.github.implementation_plan_path>" --approved "<gc.github.implementation_plan_approved_digest, or empty when unset>"
+```
+
+It prints one JSON object with `result` (`match`, `mismatch` or `unbound`),
+the `approved` and `current` digests, and the plan's front-matter `status`.
+
+- Exit 2 means the plan is missing or unreadable: close this bead with
+  `gc.outcome=fail` and `gc.failure_class=hard`.
+- The plan is bound when the check exits 0, the reported `status` is
+  `approved`, and, in `interactive` mode only, workflow root metadata has
+  `gc.github.implementation_plan_approved_by=human`. A bound plan proceeds to
+  decomposition.
+- Otherwise the plan is not bound. Do not write `tasks.md` or create beads
+  until it is.
+
 In `interactive` mode, use the passive wait + mail human gate pattern after
 writing `tasks.md` and before creating beads or starting the implementation
 convoy. This is not a timeout-driven task.

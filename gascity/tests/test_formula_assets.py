@@ -4188,6 +4188,24 @@ class FormulaAssetTests(unittest.TestCase):
             implementation_plan.index("gc.github.implementation_plan_approved_by=human"),
         )
 
+    def test_github_issue_fix_create_beads_checks_plan_digest_before_tasks(self) -> None:
+        _, create_beads = self._github_issue_fix_plan_gate_texts()
+
+        for fragment in (
+            "approval_digest.py check",
+            "gc.github.implementation_plan_approved_digest",
+            "status` is `approved`",
+            "gc.github.implementation_plan_approved_by=human",
+            "Exit 2",
+            "gc.outcome=fail",
+            "gc.failure_class=hard",
+        ):
+            with self.subTest(step="create-beads", fragment=fragment):
+                self.assertIn(fragment, create_beads)
+        check_at = create_beads.index("approval_digest.py check")
+        self.assertLess(check_at, create_beads.index("gc.github.create_beads_gate=waiting-human"))
+        self.assertLess(check_at, create_beads.index("after writing `tasks.md`"))
+
     def test_github_issue_fix_reviews_implementation_plan_without_design_alias_step(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[1]
         data = resolve_formula(root, "github-issue-fix")
