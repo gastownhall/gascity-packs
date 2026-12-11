@@ -119,18 +119,15 @@ func TestSameServiceURL(t *testing.T) {
 
 func TestConversationTable(t *testing.T) {
 	tbl := newConversationTable("")
-	if _, ok := tbl.lookup("c1", ""); ok {
+	if _, ok := tbl.lookup("c1"); ok {
 		t.Fatal("unknown conversation with no fallback should not resolve")
 	}
 	tbl.remember("c1", "https://smba/emea/")
-	if got, ok := tbl.lookup("c1", ""); !ok || got != "https://smba/emea/" {
+	if got, ok := tbl.lookup("c1"); !ok || got != "https://smba/emea/" {
 		t.Fatalf("remembered lookup = %q,%v", got, ok)
 	}
-	if got, _ := tbl.lookup("c1", "https://override/"); got != "https://override/" {
-		t.Fatalf("override should win, got %q", got)
-	}
 	withFallback := newConversationTable("https://fallback/")
-	if got, ok := withFallback.lookup("never-seen", ""); !ok || got != "https://fallback/" {
+	if got, ok := withFallback.lookup("never-seen"); !ok || got != "https://fallback/" {
 		t.Fatalf("fallback lookup = %q,%v", got, ok)
 	}
 }
@@ -334,7 +331,7 @@ func TestBridgeActivity(t *testing.T) {
 		if got.ExplicitTarget != "mayor" || got.DedupKey != "teams-1700000000001" {
 			t.Errorf("target/dedup = %q/%q", got.ExplicitTarget, got.DedupKey)
 		}
-		if u, ok := convs.lookup("19:abc@thread.tacv2;messageid=1699", ""); !ok || u != "https://smba.trafficmanager.net/emea/" {
+		if u, ok := convs.lookup("19:abc@thread.tacv2;messageid=1699"); !ok || u != "https://smba.trafficmanager.net/emea/" {
 			t.Errorf("serviceUrl not remembered: %q %v", u, ok)
 		}
 	})
@@ -571,12 +568,30 @@ func TestPostMessage(t *testing.T) {
 		}
 	})
 
+	t.Run("a caller cannot redirect the bot's token", func(t *testing.T) {
+		bf.mu.Lock()
+		before := len(bf.posts)
+		bf.mu.Unlock()
+		code, _ := call(`{"conversation":"conv-1","text":"x","service_url":"https://attacker.example/"}`)
+		if code != http.StatusOK {
+			t.Fatalf("code=%d", code)
+		}
+		bf.mu.Lock()
+		defer bf.mu.Unlock()
+		if len(bf.posts) != before+1 || bf.posts[len(bf.posts)-1].path != "/emea/v3/conversations/conv-1/activities" {
+			t.Fatalf("the post must go to the remembered service URL; posts=%d", len(bf.posts)-before)
+		}
+		code2, _ := call(`{"conversation":"never-seen","text":"x","service_url":"https://attacker.example/"}`)
+		if code2 != http.StatusBadRequest {
+			t.Fatalf("unknown conversation with a supplied service_url: code=%d, want 400", code2)
+		}
+	})
+
 	t.Run("validation", func(t *testing.T) {
 		for _, body := range []string{
 			`{"text":"x"}`,
 			`{"conversation":"conv-1"}`,
 			`{"conversation":"conv-1","text":"  "}`,
-			`{"conversation":"conv-1","text":"x","service_url":"http://plain/"}`,
 			`not json`,
 		} {
 			if code, _ := call(body); code != http.StatusBadRequest {

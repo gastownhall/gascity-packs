@@ -59,7 +59,7 @@
 //	                           Selects the token authority for the outbound
 //	                           token: botframework.com for multi-tenant apps,
 //	                           the tenant itself for single-tenant apps.
-//	TEAMS_SERVICE_URL          Fallback serviceUrl for /post-message when the
+//	TEAMS_SERVICE_URL          Fallback serviceUrl for outbound posts when the
 //	                           conversation has not been seen since start.
 //	LISTEN_PUBLIC              Public bind for /api/messages (default 0.0.0.0:8777).
 //	LISTEN_INTERNAL            TCP bind for the internal mux when GC_SERVICE_SOCKET
@@ -405,12 +405,12 @@ func (t *conversationTable) remember(conversationID, serviceURL string) {
 	t.byConv[conversationID] = serviceURL
 }
 
-// lookup resolves the serviceUrl for a conversation: an explicit override
-// wins, then the remembered value, then the configured fallback.
-func (t *conversationTable) lookup(conversationID, override string) (string, bool) {
-	if override != "" {
-		return override, true
-	}
+// lookup resolves the serviceUrl for a conversation: the one remembered from
+// a verified inbound activity, else the operator's TEAMS_SERVICE_URL. These
+// are the only places the bot's token is ever sent. A caller cannot supply
+// its own, since that would let anyone who can reach the internal listener
+// collect the token at an address of their choosing.
+func (t *conversationTable) lookup(conversationID string) (string, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	if u, ok := t.byConv[conversationID]; ok {
@@ -759,7 +759,6 @@ type postMessageReq struct {
 	Conversation string `json:"conversation"`
 	Text         string `json:"text"`
 	ReplyTo      string `json:"reply_to,omitempty"`
-	ServiceURL   string `json:"service_url,omitempty"`
 }
 
 // resourceResponse is the Bot Framework's reply to a posted activity.
@@ -787,19 +786,10 @@ func handlePostMessage(cfg config, convs *conversationTable, tokens *tokenSource
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("text exceeds %d characters", teamsMaxMessageLength))
 			return
 		}
-		override := ""
-		if req.ServiceURL != "" {
-			u, err := validServiceURL(req.ServiceURL)
-			if err != nil {
-				writeJSONError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			override = u
-		}
-		serviceURL, ok := convs.lookup(req.Conversation, override)
+		serviceURL, ok := convs.lookup(req.Conversation)
 		if !ok {
 			writeJSONError(w, http.StatusBadRequest,
-				"no serviceUrl known for this conversation: pass service_url, or set TEAMS_SERVICE_URL")
+				"no serviceUrl known for this conversation: mention the bot there once since the adapter started, or set TEAMS_SERVICE_URL")
 			return
 		}
 		token, err := tokens.get(r.Context())
@@ -882,7 +872,7 @@ func handlePublish(cfg config, convs *conversationTable, tokens *tokenSource) ht
 			fail(failurePermanent, fmt.Sprintf("text exceeds %d characters", teamsMaxMessageLength))
 			return
 		}
-		serviceURL, ok := convs.lookup(conv.ConversationID, "")
+		serviceURL, ok := convs.lookup(conv.ConversationID)
 		if !ok {
 			fail(failurePermanent, "no serviceUrl known for this conversation since start; set TEAMS_SERVICE_URL")
 			return

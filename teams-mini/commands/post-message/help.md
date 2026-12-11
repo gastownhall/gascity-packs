@@ -14,9 +14,9 @@ Flags:
   --text          Message text (Teams markdown) — required.
   --reply-to      Reply to an existing activity. Pass the inbound message's
                   id (surfaced as the conversation's reply-to id).
-  --service-url   Bot Framework service URL for the conversation. Only
-                  needed for a conversation the adapter has not seen since
-                  it started and when TEAMS_SERVICE_URL is unset.
+
+A conversation the adapter has not seen since it started needs
+TEAMS_SERVICE_URL set in the adapter's environment.
 
 Examples:
   gc teams-mini post-message --conversation "19:abc@thread.tacv2" \

@@ -15,7 +15,6 @@ set -eu
 conversation=""
 text=""
 reply_to=""
-service_url=""
 
 require_value() {
   # $1 = flag name, $2 = arg count remaining (including the flag itself)
@@ -30,11 +29,9 @@ while [ $# -gt 0 ]; do
     --conversation)  require_value "$1" "$#"; conversation="$2"; shift 2 ;;
     --text)          require_value "$1" "$#"; text="$2"; shift 2 ;;
     --reply-to)      require_value "$1" "$#"; reply_to="$2"; shift 2 ;;
-    --service-url)   require_value "$1" "$#"; service_url="$2"; shift 2 ;;
     --conversation=*) conversation="${1#*=}"; shift ;;
     --text=*)         text="${1#*=}"; shift ;;
     --reply-to=*)     reply_to="${1#*=}"; shift ;;
-    --service-url=*)  service_url="${1#*=}"; shift ;;
     -h|--help)
       cat "$(dirname "$0")/post-message/help.md"
       exit 0
@@ -74,10 +71,8 @@ body=$(jq -n \
   --arg conversation "$conversation" \
   --arg text "$text" \
   --arg reply_to "$reply_to" \
-  --arg service_url "$service_url" \
   '{conversation: $conversation, text: $text}
-   + (if $reply_to == "" then {} else {reply_to: $reply_to} end)
-   + (if $service_url == "" then {} else {service_url: $service_url} end)')
+   + (if $reply_to == "" then {} else {reply_to: $reply_to} end)')
 
 # Capture status and body separately so the adapter's JSON error payload
 # ({"ok":false,"error":...}) reaches the operator instead of being swallowed

@@ -37,8 +37,10 @@ in Teams.
     refreshed a minute before expiry; `TEAMS_APP_TYPE` selects the
     multi-tenant or single-tenant authority.
   - Per-conversation `serviceUrl` remembered in memory from inbound
-    activities, with `TEAMS_SERVICE_URL` and a per-call `service_url` as
-    fallbacks. Nothing is written to disk.
+    activities, with `TEAMS_SERVICE_URL` as the fallback. Nothing is written
+    to disk. The bot's token is only sent to one of those service URLs: a
+    caller cannot supply its own, which would let anyone who can reach the
+    internal listener collect the token.
   - Self-registers as an extmsg adapter on start (`REGISTER_ON_START`).
   - Serves gc's extmsg callback: `/publish` posts gc-initiated messages to
     Teams and answers with a receipt whose failure kind (auth, not_found,

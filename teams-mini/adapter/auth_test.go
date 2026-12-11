@@ -325,7 +325,7 @@ func TestHandleActivitiesEndToEnd(t *testing.T) {
 	if gc.count() != 1 {
 		t.Fatalf("gc received %d messages, want only the valid one", gc.count())
 	}
-	if u, _ := convs.lookup(act.Conversation.ID, ""); u == "https://attacker.example/" {
+	if u, _ := convs.lookup(act.Conversation.ID); u == "https://attacker.example/" {
 		t.Fatal("attacker serviceUrl must not be remembered")
 	}
 }

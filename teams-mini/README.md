@@ -120,10 +120,11 @@ The conversation id and the reply-to id are the ones surfaced to your session
 with the inbound message. The Bot Framework requires replies to go back
 through the regional service that delivered the message; the adapter
 remembers that per conversation while it runs. For a conversation it has not
-seen since start, pass `--service-url` or set `TEAMS_SERVICE_URL` (for most
-European tenants `https://smba.trafficmanager.net/emea/`, for the Americas
+seen since start, set `TEAMS_SERVICE_URL` (for most European tenants
+`https://smba.trafficmanager.net/emea/`, for the Americas
 `https://smba.trafficmanager.net/amer/`; the exact value is in any inbound
-activity's `serviceUrl`).
+activity's `serviceUrl`). The bot's token only ever goes to one of those two
+addresses; a caller of the verb cannot name its own.
 
 ## Running on a hardened city
 
