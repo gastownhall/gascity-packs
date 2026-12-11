@@ -26,22 +26,8 @@ description = "Review authority: report, agent, or interactive."
 default = "agent"
 
 [[template]]
-id = "{target}.setup-compound-code-review"
-title = "Prepare Compound Engineering code review"
-metadata = { "gc.run_target" = "gc.run-operator" }
-description_file = "../assets/workflows/compound-code-review/{target}.setup-compound-code-review.md"
-
-[[template]]
-id = "{target}.select-compound-reviewers"
-title = "Select Compound Engineering conditional reviewers"
-needs = ["{target}.setup-compound-code-review"]
-metadata = { "gc.run_target" = "compound-engineering.ce-code-review-selector" }
-description_file = "../assets/workflows/compound-code-review/{target}.select-compound-reviewers.md"
-
-[[template]]
 id = "{target}.compound-code-review-loop"
 title = "Run Compound Engineering code review lanes until approved"
-needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "gc.run-operator" }
 description_file = "../assets/workflows/compound-code-review/{target}.compound-code-review-loop.md"
 
@@ -53,45 +39,68 @@ mode = "exec"
 path = ".gc/scripts/checks/implementation-review-approved.sh"
 timeout = "10m"
 
+# Each review round starts by preparing its own context and reselecting
+# conditional reviewers, so a round after a fix reviews the fixed commit
+# (gastownhall/gascity-packs#687).
+[[template.children]]
+id = "{target}.setup-compound-code-review"
+title = "Prepare Compound Engineering code review"
+metadata = { "gc.run_target" = "gc.run-operator" }
+description_file = "../assets/workflows/compound-code-review/{target}.setup-compound-code-review.md"
+
+[[template.children]]
+id = "{target}.select-compound-reviewers"
+title = "Select Compound Engineering conditional reviewers"
+needs = ["{target}.setup-compound-code-review"]
+metadata = { "gc.run_target" = "compound-engineering.ce-code-review-selector" }
+description_file = "../assets/workflows/compound-code-review/{target}.select-compound-reviewers.md"
+
 [[template.children]]
 id = "{target}.correctness-review"
 title = "Compound code review: correctness"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-correctness-reviewer" }
 description_file = "../assets/workflows/compound-code-review/{target}.correctness-review.md"
 
 [[template.children]]
 id = "{target}.testing-review"
 title = "Compound code review: testing"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-testing-reviewer" }
 description_file = "../assets/workflows/compound-code-review/{target}.testing-review.md"
 
 [[template.children]]
 id = "{target}.maintainability-review"
 title = "Compound code review: maintainability"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-maintainability-reviewer" }
 description_file = "../assets/workflows/compound-code-review/{target}.maintainability-review.md"
 
 [[template.children]]
 id = "{target}.standards-review"
 title = "Compound code review: project standards"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-project-standards-reviewer" }
 description_file = "../assets/workflows/compound-code-review/{target}.standards-review.md"
 
 [[template.children]]
 id = "{target}.agent-native-review"
 title = "Compound code review: agent-native parity"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-agent-native-reviewer" }
 description_file = "../assets/workflows/compound-code-review/{target}.agent-native-review.md"
 
 [[template.children]]
 id = "{target}.learnings-research"
 title = "Compound code review: learnings research"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-learnings-researcher" }
 description_file = "../assets/workflows/compound-code-review/{target}.learnings-research.md"
 
 [[template.children]]
 id = "{target}.security-review-gate"
 title = "Gate Compound code review: security"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-code-review-selector", "ce.review_key" = "security", "ce.review_step_suffix" = "security-review", "ce.review_artifact_name" = "security.md" }
 description_file = "../assets/workflows/compound-code-review/{target}.conditional-review-gate.md"
 
@@ -105,6 +114,7 @@ description_file = "../assets/workflows/compound-code-review/{target}.security-r
 [[template.children]]
 id = "{target}.performance-review-gate"
 title = "Gate Compound code review: performance"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-code-review-selector", "ce.review_key" = "performance", "ce.review_step_suffix" = "performance-review", "ce.review_artifact_name" = "performance.md" }
 description_file = "../assets/workflows/compound-code-review/{target}.conditional-review-gate.md"
 
@@ -118,6 +128,7 @@ description_file = "../assets/workflows/compound-code-review/{target}.performanc
 [[template.children]]
 id = "{target}.api-contract-review-gate"
 title = "Gate Compound code review: API contract"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-code-review-selector", "ce.review_key" = "api-contract", "ce.review_step_suffix" = "api-contract-review", "ce.review_artifact_name" = "api-contract.md" }
 description_file = "../assets/workflows/compound-code-review/{target}.conditional-review-gate.md"
 
@@ -131,6 +142,7 @@ description_file = "../assets/workflows/compound-code-review/{target}.api-contra
 [[template.children]]
 id = "{target}.data-migration-review-gate"
 title = "Gate Compound code review: data migration"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-code-review-selector", "ce.review_key" = "data-migration", "ce.review_step_suffix" = "data-migration-review", "ce.review_artifact_name" = "data-migration.md" }
 description_file = "../assets/workflows/compound-code-review/{target}.conditional-review-gate.md"
 
@@ -144,6 +156,7 @@ description_file = "../assets/workflows/compound-code-review/{target}.data-migra
 [[template.children]]
 id = "{target}.reliability-review-gate"
 title = "Gate Compound code review: reliability"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-code-review-selector", "ce.review_key" = "reliability", "ce.review_step_suffix" = "reliability-review", "ce.review_artifact_name" = "reliability.md" }
 description_file = "../assets/workflows/compound-code-review/{target}.conditional-review-gate.md"
 
@@ -157,6 +170,7 @@ description_file = "../assets/workflows/compound-code-review/{target}.reliabilit
 [[template.children]]
 id = "{target}.adversarial-review-gate"
 title = "Gate Compound code review: adversarial"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-code-review-selector", "ce.review_key" = "adversarial", "ce.review_step_suffix" = "adversarial-review", "ce.review_artifact_name" = "adversarial.md" }
 description_file = "../assets/workflows/compound-code-review/{target}.conditional-review-gate.md"
 
@@ -170,6 +184,7 @@ description_file = "../assets/workflows/compound-code-review/{target}.adversaria
 [[template.children]]
 id = "{target}.previous-comments-review-gate"
 title = "Gate Compound code review: previous comments"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-code-review-selector", "ce.review_key" = "previous-comments", "ce.review_step_suffix" = "previous-comments-review", "ce.review_artifact_name" = "previous-comments.md" }
 description_file = "../assets/workflows/compound-code-review/{target}.conditional-review-gate.md"
 
@@ -183,6 +198,7 @@ description_file = "../assets/workflows/compound-code-review/{target}.previous-c
 [[template.children]]
 id = "{target}.julik-frontend-races-review-gate"
 title = "Gate Compound code review: frontend races"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-code-review-selector", "ce.review_key" = "julik-frontend-races", "ce.review_step_suffix" = "julik-frontend-races-review", "ce.review_artifact_name" = "julik-frontend-races.md" }
 description_file = "../assets/workflows/compound-code-review/{target}.conditional-review-gate.md"
 
@@ -196,6 +212,7 @@ description_file = "../assets/workflows/compound-code-review/{target}.julik-fron
 [[template.children]]
 id = "{target}.swift-ios-review-gate"
 title = "Gate Compound code review: Swift iOS"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-code-review-selector", "ce.review_key" = "swift-ios", "ce.review_step_suffix" = "swift-ios-review", "ce.review_artifact_name" = "swift-ios.md" }
 description_file = "../assets/workflows/compound-code-review/{target}.conditional-review-gate.md"
 
@@ -209,6 +226,7 @@ description_file = "../assets/workflows/compound-code-review/{target}.swift-ios-
 [[template.children]]
 id = "{target}.deployment-verification-gate"
 title = "Gate Compound code review: deployment verification"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-code-review-selector", "ce.review_key" = "deployment-verification", "ce.review_step_suffix" = "deployment-verification", "ce.review_artifact_name" = "deployment-verification.md" }
 description_file = "../assets/workflows/compound-code-review/{target}.conditional-review-gate.md"
 
@@ -222,6 +240,7 @@ description_file = "../assets/workflows/compound-code-review/{target}.deployment
 [[template.children]]
 id = "{target}.gap-analysis-review"
 title = "Compound code review: gap analysis"
+needs = ["{target}.select-compound-reviewers"]
 metadata = { "gc.run_target" = "compound-engineering.ce-coherence-reviewer" }
 description_file = "../assets/workflows/compound-code-review/{target}.gap-analysis-review.md"
 

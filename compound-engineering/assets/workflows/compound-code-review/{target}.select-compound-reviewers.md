@@ -1,5 +1,10 @@
 Select the Compound Engineering conditional code-review lanes.
 
+This step runs at the start of every review round, after that round's setup.
+Select against the current context: a previous round's fixes can make a
+conditional lane relevant, or no longer relevant. Earlier selections do not
+carry over; overwrite the manifest.
+
 Read the review context from workflow root metadata
 `gc.build.code_review_context_path`. Preserve the stock CE reviewer-selection
 intent by selecting conditional lanes with model judgment over the context
