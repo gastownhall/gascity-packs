@@ -2943,15 +2943,16 @@ func testAllowAnyURL(t *testing.T) {
 func TestDownloadSlackFiles(t *testing.T) {
 	testAllowAnyURL(t)
 	cases := []struct {
-		name       string
-		files      []slackFile
-		fileBodies map[string]string // url_private path -> body returned by stub
-		fileStatus map[string]int    // url_private path -> HTTP status
-		emptyStore bool
-		channel    string // override default "C123" — used by malformed-id case
-		ts         string // override default "1234.5678" — used by malformed-id case
-		wantCount  int
-		wantBodies []string
+		name          string
+		files         []slackFile
+		fileBodies    map[string]string // url_private path -> body returned by stub
+		fileStatus    map[string]int    // url_private path -> HTTP status
+		emptyStore    bool
+		channel       string // override default "C123" — used by malformed-id case
+		ts            string // override default "1234.5678" — used by malformed-id case
+		wantCount     int
+		wantBodies    []string
+		wantFilenames []string
 	}{
 		{
 			name: "single file downloaded",
@@ -2961,9 +2962,10 @@ func TestDownloadSlackFiles(t *testing.T) {
 				URLPrivate: "PLACEHOLDER/files/F1",
 				MIMEType:   "image/png",
 			}},
-			fileBodies: map[string]string{"/files/F1": "PNG-BYTES"},
-			wantCount:  1,
-			wantBodies: []string{"PNG-BYTES"},
+			fileBodies:    map[string]string{"/files/F1": "PNG-BYTES"},
+			wantCount:     1,
+			wantBodies:    []string{"PNG-BYTES"},
+			wantFilenames: []string{"1234.5678-F1-plot.png"},
 		},
 		{
 			name: "two files",
@@ -2974,6 +2976,38 @@ func TestDownloadSlackFiles(t *testing.T) {
 			fileBodies: map[string]string{"/files/F1": "AAA", "/files/F2": "BBB"},
 			wantCount:  2,
 			wantBodies: []string{"AAA", "BBB"},
+		},
+		{
+			name: "four files with the same filename keep distinct bytes and URLs",
+			files: []slackFile{
+				{ID: "F1", Name: "image.png", URLPrivate: "PLACEHOLDER/files/F1"},
+				{ID: "F2", Name: "image.png", URLPrivate: "PLACEHOLDER/files/F2"},
+				{ID: "F3", Name: "image.png", URLPrivate: "PLACEHOLDER/files/F3"},
+				{ID: "F4", Name: "image.png", URLPrivate: "PLACEHOLDER/files/F4"},
+			},
+			fileBodies: map[string]string{
+				"/files/F1": "FIRST",
+				"/files/F2": "SECOND",
+				"/files/F3": "THIRD",
+				"/files/F4": "FOURTH",
+			},
+			wantCount:     4,
+			wantBodies:    []string{"FIRST", "SECOND", "THIRD", "FOURTH"},
+			wantFilenames: []string{"1234.5678-F1-image.png", "1234.5678-F2-image.png", "1234.5678-F3-image.png", "1234.5678-F4-image.png"},
+		},
+		{
+			name: "empty file IDs still produce unique stored names",
+			files: []slackFile{
+				{Name: "image.png", URLPrivate: "PLACEHOLDER/files/noid-1"},
+				{Name: "image.png", URLPrivate: "PLACEHOLDER/files/noid-2"},
+			},
+			fileBodies: map[string]string{"/files/noid-1": "FIRST", "/files/noid-2": "SECOND"},
+			wantCount:  2,
+			wantBodies: []string{"FIRST", "SECOND"},
+			wantFilenames: []string{
+				"1234.5678-missing-id-1-image.png",
+				"1234.5678-missing-id-2-image.png",
+			},
 		},
 		{
 			name:      "no files returns nil",
@@ -3006,6 +3040,18 @@ func TestDownloadSlackFiles(t *testing.T) {
 			files:      []slackFile{{ID: "F1", URLPrivate: "PLACEHOLDER/files/F1"}},
 			emptyStore: true,
 			wantCount:  0,
+		},
+		{
+			name: "path traversal in file ID sanitized",
+			files: []slackFile{{
+				ID:         "../../outside",
+				Name:       "ok.png",
+				URLPrivate: "PLACEHOLDER/files/F1",
+			}},
+			fileBodies:    map[string]string{"/files/F1": "SAFE"},
+			wantCount:     1,
+			wantBodies:    []string{"SAFE"},
+			wantFilenames: []string{"1234.5678-_._.._outside-ok.png"},
 		},
 		{
 			name: "path traversal in name sanitized",
@@ -3089,11 +3135,19 @@ func TestDownloadSlackFiles(t *testing.T) {
 			if err != nil {
 				t.Fatalf("evalSymlinks(inboundFileStore): %v", err)
 			}
+			seenURLs := make(map[string]struct{}, len(got))
 			for i, att := range got {
+				if _, exists := seenURLs[att.URL]; exists {
+					t.Errorf("attachment[%d].url = %q, duplicates another file URL", i, att.URL)
+				}
+				seenURLs[att.URL] = struct{}{}
 				if !strings.HasPrefix(att.URL, "file://") {
 					t.Errorf("attachment[%d].url = %q, want file:// prefix", i, att.URL)
 				}
 				path := strings.TrimPrefix(att.URL, "file://")
+				if len(tc.wantFilenames) > 0 && filepath.Base(path) != tc.wantFilenames[i] {
+					t.Errorf("attachment[%d] filename = %q, want %q", i, filepath.Base(path), tc.wantFilenames[i])
+				}
 				body, err := os.ReadFile(path)
 				if err != nil {
 					t.Fatalf("read attachment[%d]: %v", i, err)

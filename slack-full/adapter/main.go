@@ -2935,7 +2935,7 @@ func processSlackEvent(cfg config, aliasReg *handleAliasRegistry, threadReg *thr
 
 // downloadSlackFiles fetches each file's bytes from Slack (Bearer-auth
 // against url_private), writes them to
-// $INBOUND_FILE_STORE/<channel>/<ts>-<safe-filename>, and returns
+// $INBOUND_FILE_STORE/<channel>/<ts>-<file-id>-<safe-filename>, and returns
 // externalAttachment records pointing at the local file:// path. Any file
 // that fails to download is dropped from the returned slice and a
 // warning is logged — the inbound is still posted with whatever files
@@ -2958,7 +2958,8 @@ func downloadSlackFiles(cfg config, channel, ts string, files []slackFile) []ext
 	}
 	tsPrefix := safePathComponent(ts)
 	out := make([]externalAttachment, 0, len(files))
-	for _, f := range files {
+	usedDestNames := make(map[string]struct{}, len(files))
+	for i, f := range files {
 		if f.URLPrivate == "" {
 			log.Printf("inbound file %s: url_private empty, dropped", f.ID)
 			continue
@@ -2970,7 +2971,22 @@ func downloadSlackFiles(cfg config, channel, ts string, files []slackFile) []ext
 		if name == "" {
 			name = f.ID
 		}
-		dest := filepath.Join(channelDir, tsPrefix+"-"+safeFilename(name))
+		fileID := safeFilename(f.ID)
+		if f.ID == "" {
+			fileID = fmt.Sprintf("missing-id-%d", i+1)
+		}
+		fileID = truncateFilenameBytes(fileID, maxInboundFileIDBytes)
+		destName := ""
+		for duplicate := 1; ; duplicate++ {
+			candidate := inboundAttachmentFilename(tsPrefix, fileID, name, duplicate)
+			if _, exists := usedDestNames[candidate]; exists {
+				continue
+			}
+			usedDestNames[candidate] = struct{}{}
+			destName = candidate
+			break
+		}
+		dest := filepath.Join(channelDir, destName)
 		if err := slackDownloadToFile(cfg.slackBotToken, f.URLPrivate, dest); err != nil {
 			log.Printf("inbound file %s download failed: %v", f.ID, err)
 			continue
@@ -2985,6 +3001,40 @@ func downloadSlackFiles(cfg config, channel, ts string, files []slackFile) []ext
 		})
 	}
 	return out
+}
+
+const (
+	maxInboundStoredFilenameBytes = 200
+	maxInboundFileIDBytes         = 64
+)
+
+// inboundAttachmentFilename keeps the existing filename budget while adding
+// the file ID. The numeric suffix handles duplicate IDs and IDs that collapse
+// to the same cleaned filename.
+func inboundAttachmentFilename(tsPrefix, fileID, name string, duplicate int) string {
+	suffix := ""
+	if duplicate > 1 {
+		suffix = fmt.Sprintf("-%d", duplicate)
+	}
+	namePart := safeFilename(name)
+	nameBudget := maxInboundStoredFilenameBytes - len(tsPrefix) - len(fileID) - 2 - len(suffix)
+	namePart = truncateFilenameBytes(namePart, nameBudget)
+	return tsPrefix + "-" + fileID + "-" + namePart + suffix
+}
+
+// truncateFilenameBytes cuts at a UTF-8 boundary so a stored filename stays
+// valid when its parts must fit the filesystem name budget.
+func truncateFilenameBytes(value string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(value) <= maxBytes {
+		return value
+	}
+	for maxBytes > 0 && value[maxBytes]&0xc0 == 0x80 {
+		maxBytes--
+	}
+	return value[:maxBytes]
 }
 
 // safePathComponent sanitizes a Slack-supplied identifier (channel id, ts)
@@ -3060,8 +3110,8 @@ func safeFilename(name string) string {
 	for strings.HasPrefix(cleaned, ".") {
 		cleaned = "_" + cleaned[1:]
 	}
-	if len(cleaned) > 200 {
-		cleaned = cleaned[:200]
+	if len(cleaned) > maxInboundStoredFilenameBytes {
+		cleaned = truncateFilenameBytes(cleaned, maxInboundStoredFilenameBytes)
 	}
 	if cleaned == "" {
 		return "file"
