@@ -4,17 +4,17 @@ an in-process fake-hc: the observe.v1 promises (exec-session-provider.md
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import os
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import pytest
 from cityharness import City, make_city
 from fakehc.rawclient import raw_call
+from gc_runtime_herdr_core.rpp import frozen
 
 IDENTITY = {
     "GC_SESSION_ID": "mc-1",
@@ -59,6 +59,34 @@ def test_start_then_observe_running_with_identity_and_agent(city: City) -> None:
     assert "agent" not in observe(city, "mc-mayor")  # no names: not judged
 
 
+def test_observe_reports_a_host_agent_pid(city: City) -> None:
+    # Boxes run on gc's host: agent_pid is a live host process of the caller's user.
+    assert city.start("mc-a", start_config()).code == 0
+    [record] = city.terminals()
+    unjudged = observe(city, "mc-a")
+    assert unjudged["agent_pid"] == str(record["pid"]), "without names, the box's program"
+    os.kill(int(unjudged["agent_pid"]), 0)
+    judged = observe(city, "mc-a", "cat")
+    assert judged["agent"] == "alive"
+    os.kill(int(judged["agent_pid"]), 0)  # the agent's own process, in the box's tree
+    assert "agent_pid" not in observe(city, "mc-a", "no-such-agent"), "a dead agent has no pid"
+
+
+def test_the_agent_gets_gcs_home(city: City) -> None:
+    # gc reads transcripts on this host under its own HOME, so the agent writes them there.
+    work = city.root / "home-probe"
+    work.mkdir()
+    command = f'echo "$HOME" > {work}/{{name}}; exec cat'
+    gc_home = str(city.root / "gc-home")
+    assert city.start("mc-a", start_config(command=command.format(name="a")), extra={"HOME": gc_home}).code == 0
+    wait_for(lambda: (work / "a").exists() and (work / "a").read_text().strip() != "")
+    assert (work / "a").read_text().strip() == gc_home
+    env = dict(IDENTITY, HOME=str(city.root / "session-home"))
+    assert city.start("mc-b", start_config(command=command.format(name="b"), env=env), extra={"HOME": gc_home}).code == 0
+    wait_for(lambda: (work / "b").exists() and (work / "b").read_text().strip() != "")
+    assert (work / "b").read_text().strip() == str(city.root / "session-home"), "the session's HOME wins"
+
+
 def test_terminal_carries_labels_name_and_no_session_env(city: City) -> None:
     secret = "sk-very-secret-value-1234"
     config = start_config(env=dict(IDENTITY, ANTHROPIC_API_KEY=secret))
@@ -96,12 +124,17 @@ def test_stop_is_idempotent_and_leaves_absent(city: City) -> None:
     assert not (Path(city.context().state_dir("meta")) / f"{obj}.json").exists()
 
 
-def test_stop_with_the_core_down_exits_1(city: City) -> None:
+def test_stop_with_the_core_gone_and_nothing_of_it_running_exits_0(city: City) -> None:
+    # The core went down with its programs (no holder, no core process left):
+    # the name runs nothing, and stop starts no core to say so. With a holder
+    # still running, stop cannot tell (test_herdrcore_server).
     assert city.start("mc-a", start_config()).code == 0
     city.fake.close()  # type: ignore[union-attr]
-    done = city.run("stop", "mc-a", extra={"GC_RPP_FAULT": ""})
-    assert done.code == 1
     city.fake = None
+    done = city.run("stop", "mc-a", extra={"GC_RPP_FAULT": ""})
+    assert done.code == 0, done.stderr
+    time.sleep(0.5)
+    assert not os.path.exists(city.paths.socket), "no core was started"
 
 
 def test_exited_program_reads_dead_and_its_screen_stays_readable(city: City) -> None:
@@ -127,7 +160,8 @@ def test_kept_terminal_after_holder_loss_is_a_dead_box(city: City) -> None:
     wait_for(lambda: city.terminals()[0]["pid"] is not None)  # the replacement shell
     assert observe(city, "mc-a")["state"] == "dead"
     assert city.run("is-running", "mc-a").text.strip() == "false"
-    assert city.run("nudge", "mc-a", stdin=b"hello").code == 0  # gone: nothing typed
+    nudged = city.run("nudge", "mc-a", stdin=b"hello")
+    assert nudged.code == 80 and json.loads(nudged.stdout)["outcome"] == "gone"  # nothing typed
     assert city.fake.input_log(address) == []  # type: ignore[union-attr]
 
 
@@ -323,20 +357,20 @@ def test_inventory_refreshes_activity_of_agents_that_never_report(city: City) ->
 
 
 @pytest.mark.parametrize("miss", ["failed", "deadline"])
-def test_inventory_reads_a_screen_it_did_not_read_as_active_now(
+def test_inventory_reports_unknown_activity_for_a_screen_it_did_not_read(
     city: City, monkeypatch: pytest.MonkeyPatch, miss: str
 ) -> None:
     from gc_runtime_herdr_core.herdrcore import reads
     from gc_runtime_herdr_core.rpp.wire import rfc3339_ms
 
     clock = [int(time.time() * 1000)]
-    city.host = dataclasses.replace(city.host, now_ms=lambda: clock[0])
+    city.host = frozen.replace(city.host, now_ms=lambda: clock[0])
     assert city.start("mc-a", start_config()).code == 0
     assert city.start("mc-b", start_config()).code == 0
 
-    def last() -> Dict[str, str]:
+    def last() -> Dict[str, Any]:
         doc = json.loads(city.run("inventory").stdout)
-        return {entry["name"]: str(entry["last_activity"]) for entry in doc["sessions"]}
+        return {entry["name"]: entry["last_activity"] for entry in doc["sessions"]}
 
     still = last()  # cat's screens stay as they are from here on
     assert still == {"mc-a": rfc3339_ms(clock[0]), "mc-b": rfc3339_ms(clock[0])}
@@ -347,11 +381,92 @@ def test_inventory_reads_a_screen_it_did_not_read_as_active_now(
             city.fake.fail_next("terminal.read", "unavailable", count=2)  # type: ignore[union-attr]
         else:
             patch.setattr(reads, "SCREEN_READ_RESERVE_S", 1e9)  # no time left for any read
-        now = rfc3339_ms(clock[0])
-        assert last() == {"mc-a": now, "mc-b": now}, "an hour-old time could let gc's idle arm stop a busy box"
+        # Neither the hour-old cached time (gc's idle arm could stop a busy
+        # box) nor "now" (a guess): the pass could not tell.
+        assert last() == {"mc-a": None, "mc-b": None}
     assert city.fake.call_count("terminal.read") == read_before + (2 if miss == "failed" else 0)  # type: ignore[union-attr]
     # The stored entries stay: reading the same screens again gives back their time.
     assert last() == still
+    # One failed read leaves only its own box unknown.
+    city.fake.fail_next("terminal.read", "unavailable", count=1)  # type: ignore[union-attr]
+    assert sorted(last().values(), key=str) == sorted([None, still["mc-a"]], key=str)
+
+
+def test_inventory_stops_reading_screens_once_canceled(city: City, monkeypatch: pytest.MonkeyPatch) -> None:
+    from gc_runtime_herdr_core.hc.types import ReadResult
+    from gc_runtime_herdr_core.herdrcore import reads
+    from gc_runtime_herdr_core.rpp.cancel import Cancelled
+
+    for name in ("mc-a", "mc-b", "mc-c"):
+        assert city.start(name, start_config()).code == 0
+    ctx = city.context()
+    client = ctx.client(read=True)
+    records = reads.list_city(client, ctx)
+    original = client.read_screen
+
+    def read_then_cancel(address: str) -> ReadResult:
+        screen = original(address)
+        ctx.request.cancel.cancel("SIGTERM")  # gc cancels while the first read is out
+        return screen
+
+    monkeypatch.setattr(client, "read_screen", read_then_cancel)
+    before = city.fake.call_count("terminal.read")  # type: ignore[union-attr]
+    with pytest.raises(Cancelled):
+        reads.refresh_screens(ctx, client, records)
+    assert city.fake.call_count("terminal.read") == before + 1  # type: ignore[union-attr]
+
+
+def test_inventory_loads_and_stores_the_activity_cache_once_per_pass(
+    city: City, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gc_runtime_herdr_core.herdrcore import activity
+
+    names = [f"mc-{n}" for n in range(6)]
+    for name in names:
+        assert city.start(name, start_config()).code == 0
+    calls = {"load": 0, "store": 0}
+    load, store = activity._load, activity._store
+
+    def counted_load(ctx: Any) -> Any:
+        calls["load"] += 1
+        return load(ctx)
+
+    def counted_store(ctx: Any, seen: Any) -> None:
+        calls["store"] += 1
+        store(ctx, seen)
+
+    monkeypatch.setattr(activity, "_load", counted_load)
+    monkeypatch.setattr(activity, "_store", counted_store)
+    first = json.loads(city.run("inventory").stdout)
+    assert all(entry["last_activity"] for entry in first["sessions"])
+    assert calls == {"load": 1, "store": 1}, "every new screen goes in one store"
+    calls.update(load=0, store=0)
+    city.run("inventory")
+    assert calls == {"load": 1, "store": 0}, "nothing changed: nothing stored"
+
+
+def test_a_pass_with_no_screen_to_note_takes_no_activity_lock(city: City, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every box reported its own status (or none runs): the pass only reads
+    the cache, and never waits on the lock that input notes and other
+    inventories take."""
+    from gc_runtime_herdr_core.herdrcore import activity
+    from gc_runtime_herdr_core.herdrcore.context import OpContext
+
+    ctx = city.context()
+    locked: List[str] = []
+    real_lock = OpContext.lock
+
+    def counted_lock(self: OpContext, name: str, **kwargs: Any) -> Any:
+        locked.append(name)
+        return real_lock(self, name, **kwargs)
+
+    monkeypatch.setattr(OpContext, "lock", counted_lock)
+    assert activity.note_screens(ctx, {}) == {}
+    assert locked == []
+    activity.note_screens(ctx, {"obj-1": "screen"})
+    assert locked == ["activity"]
+    assert set(activity.note_screens(ctx, {})) == {"obj-1"}
+    assert locked == ["activity"]
 
 
 def test_a_lost_run_reply_is_found_by_its_object_never_sent_again(city: City) -> None:
@@ -546,3 +661,23 @@ def test_an_agent_that_dies_during_startup_fails_the_start(city: City) -> None:
     assert done.code == 1 and "exited during startup" in done.stderr
     one_shot = city.start("mc-b", start_config(command="exit 0", lifecycle="one_shot"))
     assert one_shot.code == 0, one_shot.stderr
+
+
+def test_stop_of_a_provisioned_only_name_drops_its_record_and_exits_0(city: City) -> None:
+    from gc_runtime_herdr_core.herdrcore.provisioned import record_path
+
+    assert city.run("provision", "mc-a", stdin=start_config().encode()).code == 0
+    path = Path(record_path(city.context(), "mc-a"))
+    assert path.exists()
+    done = city.run("stop", "mc-a")
+    assert done.code == 0, done.stderr
+    assert not path.exists()
+    assert city.run("stop", "mc-a").code == 0
+
+
+def test_a_welded_start_drops_a_stale_provision_record(city: City) -> None:
+    from gc_runtime_herdr_core.herdrcore.provisioned import record_path
+
+    assert city.run("provision", "mc-a", stdin=start_config().encode()).code == 0
+    assert city.start("mc-a", start_config()).code == 0
+    assert not Path(record_path(city.context(), "mc-a")).exists()

@@ -3,7 +3,9 @@
 On Linux the snapshot comes from ``/proc`` (an injectable root, so tests use
 a fake tree); elsewhere from ``ps -ww``. A process's start-time token tells a
 recycled pid from the process captured earlier, so nothing is signalled
-unless it is still the same process.
+unless it is still the same process. On Linux the token counts clock ticks
+from boot, so one kept across ops holds only with the boot it was read in
+(:meth:`ProcSource.boot`): after a reboot it may name another process.
 
 A process that exits during the read is left out. One of this user's that
 cannot be read is *opaque*: it has no name or command, and its parent is
@@ -31,12 +33,16 @@ watchdog, bd's database proxy, gc's nudge poller), and tmux follows its
 session's root, and never signals one): a tmux server copies its founder's
 environment, so one founded from inside a session carries that session's
 identity into every pane it later runs, the user's own shells and editors
-and, for a server a gc command founded, a whole tmux-runtime city. As in
-gc, tmux is known by its exact names: a renamed tmux (``tmux-next``) or a
-GNU ``screen`` server is not fenced. Fencing everything under a server is
-the pack's own choice: gc fences the tmux process alone and reads each
-pane as a root of its own, but the token scan here would end every pane
-of a server founded from inside the session. The fence covers only what
+and, for a server a gc command founded, a whole tmux-runtime city. This
+fence differs from gc's: gc's (gastownhall/gascity#9129) covers a tmux
+server or client carrying a ``GC_SESSION_ID`` and everything under it, and
+on Linux also recognizes a renamed tmux (a name of up to 14 characters) by
+its title; this one covers any tmux server or client, with or without a
+session id, but knows tmux only by the exact names in :data:`TMUX_NAMES`,
+so a renamed tmux (``tmux-next``) or a GNU ``screen`` server founded from
+inside the session is not fenced here and dies with its stop, though on
+Linux gc's cleanup spares such a renamed tmux.
+The fence covers only what
 still runs under a server: a process detached from a pane (re-parented to
 init) is not fenced, and work an agent runs under tmux is, so it outlives
 the session's stop.
@@ -45,13 +51,11 @@ the session's stop.
 from __future__ import annotations
 
 import os
-import signal
-import subprocess
 import sys
 import time
-from dataclasses import dataclass, replace
-from typing import Callable, Dict, Final, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Callable, Collection, Dict, Final, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from ..rpp.frozen import frozen, replace
 from .infra_argv import is_infrastructure_argv
 
 INTERPRETERS: Final = frozenset({"node", "bun", "npx", "deno"})
@@ -65,13 +69,21 @@ titled ``tmux: server``). Exact, path-stripped: a ``tmux-*`` wrapper may be
 an agent."""
 
 _PS_TIMEOUT_S: Final = 2.0
+_READ_CHUNK: Final = 1 << 16
+"""Bytes per read of a ``/proc`` file (each is read to its end)."""
+
+PS_ENV: Final[Mapping[str, str]] = {"PATH": "/usr/bin:/bin", "TZ": "UTC0", "LC_ALL": "C"}
+"""The whole environment ``ps`` runs with. ``lstart`` is printed in the
+reading process's time zone and locale, so every reader prints it in UTC
+and English: a start token then reads the same in every process, whatever
+its zone or locale, and across a change of the host's zone."""
 
 
 class ProcError(Exception):
     """The process table cannot be read."""
 
 
-@dataclass(frozen=True)
+@frozen
 class Proc:
     """One process as the snapshot saw it."""
 
@@ -104,6 +116,11 @@ class ProcSource:
 
     def snapshot(self) -> Dict[int, Proc]:
         raise NotImplementedError
+
+    def process(self, pid: int) -> Optional[Proc]:
+        """``pid`` as a snapshot would see it; None when it is gone. Raises
+        :class:`ProcError` when the process table cannot be read."""
+        return self.snapshot().get(pid)
 
     def environ(self, pid: int) -> Optional[Dict[str, str]]:
         """``pid``'s environment; None when the process is gone.
@@ -144,6 +161,13 @@ class ProcSource:
         cannot be told."""
         return None
 
+    def boot(self) -> Optional[str]:
+        """The boot the start-time tokens count from: a token kept with
+        another boot's names another process. Empty where tokens are
+        wall-clock times, which hold across boots; None when it cannot be
+        told."""
+        return ""
+
     def kill(self, pid: int, sig: int) -> None:
         """Signal ``pid``; a process that is gone is not an error."""
         try:
@@ -162,8 +186,18 @@ class LinuxProcs(ProcSource):
         self._uid = os.getuid() if uid is None else uid
 
     def _read(self, pid: int, leaf: str) -> bytes:
-        with open(os.path.join(self._root, str(pid), leaf), "rb") as handle:
-            return handle.read()
+        # os.open/os.read rather than open(): the same bytes and OSErrors,
+        # without a file object per read (a scan reads every process).
+        fd = os.open(os.path.join(self._root, str(pid), leaf), os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            chunks: List[bytes] = []
+            while True:
+                chunk = os.read(fd, _READ_CHUNK)
+                if not chunk:
+                    return b"".join(chunks)
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
 
     def _proc(self, pid: int) -> Optional[Proc]:
         try:
@@ -261,6 +295,11 @@ class LinuxProcs(ProcSource):
             if proc.pid in parents:
                 out[proc.pid] = replace(proc, ppid=parents[proc.pid])
 
+    def process(self, pid: int) -> Optional[Proc]:
+        """``pid`` alone, without listing the table. An opaque process is
+        returned unplaced (parent 0)."""
+        return self._proc(pid)
+
     def exe(self, pid: int) -> Optional[str]:
         try:
             return os.readlink(os.path.join(self._root, str(pid), "exe"))
@@ -319,6 +358,16 @@ class LinuxProcs(ProcSource):
                 return int(words[1]) * 1000 + int(proc.start) * 1000 // ticks
         return None
 
+    def boot(self) -> Optional[str]:
+        """The kernel's boot id (``sys/kernel/random/boot_id``): ``starttime``
+        counts clock ticks from boot."""
+        try:
+            with open(os.path.join(self._root, "sys", "kernel", "random", "boot_id"), "rb") as handle:
+                text = handle.read().decode("ascii", "replace").strip()
+        except OSError:
+            return None
+        return text or None
+
     def environ(self, pid: int) -> Optional[Dict[str, str]]:
         try:
             raw = self._read(pid, "environ")
@@ -330,14 +379,17 @@ class LinuxProcs(ProcSource):
 
 
 class PsProcs(ProcSource):
-    """``ps`` on hosts without ``/proc`` (macOS)."""
+    """``ps`` on hosts without ``/proc`` (macOS), run under :data:`PS_ENV`."""
 
     lossy_environ = True
 
     def _ps(self, *args: str) -> str:
+        import subprocess  # only macOS reads processes through ps
+
         try:
             done = subprocess.run(
                 ["ps", *args],
+                env=dict(PS_ENV),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=_PS_TIMEOUT_S,
@@ -349,6 +401,24 @@ class PsProcs(ProcSource):
             raise ProcError(f"ps exited {done.returncode}")
         return done.stdout.decode("utf-8", "surrogateescape")
 
+    def process(self, pid: int) -> Optional[Proc]:
+        """``pid`` alone, read as :meth:`snapshot` reads every process."""
+        try:
+            text = self._ps("-ww", "-o", "pid=,ppid=,uid=,stat=,lstart=,args=", "-p", str(pid))
+        except ProcError:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return None  # ps exits 1 for a pid that is gone
+            except PermissionError:
+                pass
+            raise
+        for line in text.splitlines():
+            proc = _ps_proc(line, {})
+            if proc is not None and proc.pid == pid:
+                return proc
+        return None
+
     def snapshot(self) -> Dict[int, Proc]:
         out: Dict[int, Proc] = {}
         comms: Dict[int, str] = {}
@@ -357,28 +427,19 @@ class PsProcs(ProcSource):
             if len(parts) == 2 and parts[0].isdigit():
                 comms[int(parts[0])] = parts[1]
         for line in self._ps("-ww", "-axo", "pid=,ppid=,uid=,stat=,lstart=,args=").splitlines():
-            parts = line.split()
-            # lstart is five words: "Mon Nov  9 08:00:00 2026".
-            if len(parts) < 10 or not (parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit()):
-                continue
-            pid = int(parts[0])
-            out[pid] = Proc(
-                pid=pid,
-                ppid=int(parts[1]),
-                uid=int(parts[2]),
-                start=" ".join(parts[4:9]),
-                comm=comms.get(pid, ""),
-                argv=tuple(parts[9:]),
-                state=parts[3],
-            )
+            proc = _ps_proc(line, comms)
+            if proc is not None:
+                out[proc.pid] = proc
         if not out:
             raise ProcError("ps lists no process")
         return out
 
     def started_ms(self, proc: Proc) -> Optional[int]:
-        """``lstart`` ("Mon Nov 9 08:00:00 2026", local time), to the second."""
+        """``lstart`` ("Mon Nov 9 08:00:00 2026", UTC: :data:`PS_ENV`), to the second."""
+        import calendar
+
         try:
-            return int(time.mktime(time.strptime(proc.start, "%a %b %d %H:%M:%S %Y"))) * 1000
+            return calendar.timegm(time.strptime(proc.start, "%a %b %d %H:%M:%S %Y")) * 1000
         except (ValueError, OverflowError):
             return None
 
@@ -419,6 +480,24 @@ class PsProcs(ProcSource):
             if words and words[0].isdigit() and int(words[0]) in wanted:
                 out[int(words[0])] = _ps_environ(words[1:])
         return out
+
+
+def _ps_proc(line: str, comms: Mapping[int, str]) -> Optional[Proc]:
+    """One ``pid ppid uid stat lstart args`` line of ``ps``; None when it is not one."""
+    parts = line.split()
+    # lstart is five words: "Mon Nov  9 08:00:00 2026".
+    if len(parts) < 10 or not (parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit()):
+        return None
+    pid = int(parts[0])
+    return Proc(
+        pid=pid,
+        ppid=int(parts[1]),
+        uid=int(parts[2]),
+        start=" ".join(parts[4:9]),
+        comm=comms.get(pid, ""),
+        argv=tuple(parts[9:]),
+        state=parts[3],
+    )
 
 
 def _ps_environ(words: Iterable[str]) -> Dict[str, str]:
@@ -479,9 +558,9 @@ def children_index(snapshot: Snapshot) -> Dict[int, List[int]]:
 
 
 def subtree(
-    snapshot: Snapshot, root: int, index: Optional[Mapping[int, List[int]]] = None, *, prune: Optional[int] = None
+    snapshot: Snapshot, root: int, index: Optional[Mapping[int, List[int]]] = None, *, prune: Collection[int] = ()
 ) -> List[Proc]:
-    """``root`` and every descendant, in breadth-first order; a descendant
+    """``root`` and every descendant, in breadth-first order; a descendant in
     ``prune`` is left out, and so is everything under it."""
     if root not in snapshot:
         return []
@@ -495,7 +574,7 @@ def subtree(
             continue
         seen.add(pid)
         out.append(snapshot[pid])
-        queue.extend(kid for kid in kids.get(pid, ()) if kid != prune)
+        queue.extend(kid for kid in kids.get(pid, ()) if kid not in prune)
     return out
 
 
@@ -506,11 +585,11 @@ def is_tmux(proc: Proc) -> bool:
     return any(os.path.basename(head.strip()) in TMUX_NAMES for head in heads if head.strip())
 
 
-def fenced_pids(snapshot: Snapshot, *, own: Optional[int] = None) -> FrozenSet[int]:
+def fenced_pids(snapshot: Snapshot, *, own: Collection[int] = ()) -> FrozenSet[int]:
     """Every infrastructure process (city infrastructure, tmux) and its whole
-    subtree. A tmux server above ``own`` (the program a kill ends: its
-    core was started from a tmux pane) fences none of ``own``'s tree; one
-    inside it still fences its own subtree."""
+    subtree. A tmux server above one of ``own`` (the programs a kill ends:
+    their core was started from a tmux pane) fences none of that program's
+    tree; one inside it still fences its own subtree."""
     index = children_index(snapshot)
     fenced: Set[int] = set()
     for proc in snapshot.values():
@@ -630,6 +709,8 @@ def kill_captured(
     still the captured process: when the table cannot be re-read, every
     target not yet known to have ended is reported as surviving and none is
     signalled."""
+    import signal
+
     unsure: List[Proc] = []
 
     def alive(targets: Sequence[Proc]) -> Optional[List[Proc]]:
@@ -678,7 +759,16 @@ def scan_environ(source: ProcSource, snapshot: Snapshot, key: str, value: str) -
     A process whose environment cannot be read is skipped: a non-dumpable
     process of the user (ssh-agent, for one) has a root-owned ``environ``,
     and failing on it would fail every scan."""
+    return scan_environ_any(source, snapshot, key, frozenset({value}))
+
+
+def scan_environ_any(source: ProcSource, snapshot: Snapshot, key: str, values: FrozenSet[str]) -> List[Proc]:
+    """This user's processes whose environment holds ``key`` set to one of
+    ``values`` (never an empty one), read as :func:`scan_environ` reads."""
+    wanted = values - {""}
+    if not wanted:
+        return []
     uid = os.getuid()
     mine = [proc for proc in snapshot.values() if proc.uid == uid and proc.pid != os.getpid()]
     envs = source.environs(proc.pid for proc in mine)
-    return [proc for proc in mine if envs.get(proc.pid, {}).get(key) == value]
+    return [proc for proc in mine if envs.get(proc.pid, {}).get(key, "") in wanted]
