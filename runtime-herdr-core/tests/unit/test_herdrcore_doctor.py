@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import pytest
-from fakehc import FakeHc
+from fakehc import FakeHc, hc_installed_by
 from fakehc.procfs import add_proc, add_unix_socket
 
 from gc_runtime_herdr_core.hc.paths import HcPaths, ensure_dirs, resolve_paths
@@ -34,6 +34,8 @@ PACK = Path(__file__).resolve().parents[2]
 STUB = b"#!/bin/sh\nexit 0\n"
 CORE_PID = os.getpid()
 """The in-process fake core's pid, as ``server.status`` reports it."""
+AS_HC_REPORTS = "as hc reports it"
+"""``start_core``'s default ``installed_by``: what hc reports for the core's executable."""
 
 
 def pack_script_env(city: Path, extra: Mapping[str, str]) -> Dict[str, str]:
@@ -113,19 +115,32 @@ class DoctorCity:
         ctx = admin_context(self.env, admin_host(self.env, sys.executable), name="t", deadline_s=5, cancel=CancelToken())
         return core_env(ctx, str(self.hc_bin))
 
-    def start_core(self, *, version: str = "0.1.19", environ: Optional[Dict[str, str]] = None, exe: Optional[str] = None, cgroup: Optional[str] = None) -> FakeHc:
+    def start_core(
+        self,
+        *,
+        version: str = "0.1.19",
+        environ: Optional[Dict[str, str]] = None,
+        exe: Optional[str] = None,
+        cgroup: Optional[str] = None,
+        argv: Optional[List[str]] = None,
+        installed_by: Optional[str] = AS_HC_REPORTS,
+    ) -> FakeHc:
         """Serve the city's socket with a core of ``version`` that runs, by
-        default, the pack's install of that version."""
+        default, the pack's install of that version, and reports its origin
+        as hc would for that executable (:func:`fakehc.hc_installed_by`)."""
         ensure_dirs(self.paths)
-        self.fake = FakeHc(self.paths.socket, version=version)
+        exe = exe or str(self.install_root / version / "herdr-core")
+        if installed_by == AS_HC_REPORTS:
+            installed_by = hc_installed_by(exe[: -len(doctor.DELETED_SUFFIX)] if exe.endswith(doctor.DELETED_SUFFIX) else exe)
+        self.fake = FakeHc(self.paths.socket, version=version, installed_by=installed_by)
         self.fake.start()
         add_proc(
             self.proc,
             CORE_PID,
             ppid=1,
-            argv=[str(self.hc_bin), "serve"],
+            argv=argv or [str(self.hc_bin), "serve"],
             env=self.expected_core_env() if environ is None else environ,
-            exe=exe or str(self.install_root / version / "herdr-core"),
+            exe=exe,
             cgroup=cgroup,
         )
         return self.fake
@@ -276,6 +291,19 @@ def test_hc_core_errors_when_a_running_citys_core_is_down(dc: DoctorCity) -> Non
     assert code == 2 and lines[0].startswith("the city runs but its core does not answer")
 
 
+def test_hc_core_is_ok_for_a_city_server_stop_parked(dc: DoctorCity) -> None:
+    """`gc stop` runs server-stop, which parks the city and stops its core; a
+    `gc start` with no herdr-core session due leaves it down on purpose, and
+    no read kicks it, so an old kick record is no sign of a core that fails."""
+    dc.run_city()
+    write_kick(dc, ok=True, age_ms=3 * 24 * 3600 * 1000, detail="started")
+    state = Path(dc.paths.state_root) / "pack" / dc.paths.city_id
+    (state / "parked.json").write_text(json.dumps({"at_ms": int(time.time() * 1000)}) + "\n")
+    (state / "parked.json").chmod(0o600)
+    code, lines = dc.run("hc-core")
+    assert (code, lines) == (0, ["no core runs (stopped by server-stop; the next session start brings it back)"])
+
+
 def test_hc_core_errors_on_a_crash_looping_core(dc: DoctorCity) -> None:
     write_kick(dc, ok=False, age_ms=1000, detail="hc server start exited 1")
     code, lines = dc.run("hc-core")
@@ -288,6 +316,149 @@ def test_hc_core_passes_for_the_packs_own_pinned_core(dc: DoctorCity) -> None:
     dc.start_core()
     code, lines = dc.run("hc-core")
     assert (code, lines[0]) == (0, "the city's core runs herdr-core 0.1.19"), lines
+
+
+def test_hc_reports_the_packs_read_only_install_as_a_system_package_managers(dc: DoctorCity) -> None:
+    """The premise: the pack installs the pinned build read-only so that ``hc
+    update`` cannot replace it, and hc names any binary in a folder it cannot
+    write as from a ``system package manager``."""
+    if os.getuid() == 0:
+        pytest.skip("root may write any folder")
+    dc.install_pinned()
+    assert hc_installed_by(str(dc.hc_bin)) == "system package manager"
+
+
+def test_hc_core_takes_the_packs_own_pinned_build_for_what_it_is(dc: DoctorCity) -> None:
+    dc.install_pinned()
+    dc.run_city()
+    dc.start_core(installed_by="system package manager")
+    code, lines = dc.run("hc-core")
+    assert (code, lines[0]) == (0, "the city's core runs herdr-core 0.1.19"), lines
+    assert not any("package manager" in line for line in lines), lines
+
+
+def _change_pinned(dc: DoctorCity) -> None:
+    dc.hc_bin.parent.chmod(0o755)
+    dc.hc_bin.chmod(0o755)
+    dc.hc_bin.write_bytes(STUB + b"# changed\n")
+    dc.hc_bin.chmod(0o555)
+    dc.hc_bin.parent.chmod(0o555)
+
+
+@pytest.mark.parametrize("origin", ["homebrew", "changed-since-install", "replaced-under-the-core", "unreadable-executable"])
+def test_hc_core_warns_for_any_other_origin(dc: DoctorCity, origin: str) -> None:
+    """Only the pack's own pinned build, unchanged since its install, is
+    recognised; ``installed_by`` is trusted for every other origin."""
+    dc.install_pinned()
+    dc.run_city()
+    exe: Optional[str] = None
+    if origin == "homebrew":
+        exe = "/opt/homebrew/Cellar/herdr-core/0.1.19/bin/herdr-core"
+    elif origin == "replaced-under-the-core":
+        exe = str(dc.hc_bin) + doctor.DELETED_SUFFIX
+    expected = "homebrew" if origin == "homebrew" else "system package manager"
+    dc.start_core(exe=exe, installed_by=expected)
+    if origin == "changed-since-install":
+        _change_pinned(dc)
+    elif origin == "unreadable-executable":
+        (dc.proc / str(CORE_PID) / "exe").unlink()
+    code, lines = dc.run("hc-core")
+    assert code >= 1, lines
+    assert f"the core's hc came from {expected}, which updates it outside the pin" in lines, lines
+
+
+@pytest.mark.parametrize("exe_seen", ["copy", "link"])
+def test_hc_core_refuses_a_symlink_at_the_pinned_path(dc: DoctorCity, exe_seen: str) -> None:
+    """A symlink at the pinned path to a byte-identical copy outside the
+    install root is not the pack's own build, though the copy's sha256 is the
+    pin's: the core runs a file the pack did not install."""
+    dc.install_pinned()
+    dc.run_city()
+    outside = dc.tmp / "elsewhere" / "herdr-core"
+    outside.parent.mkdir(parents=True)
+    outside.write_bytes(STUB)
+    outside.chmod(0o555)
+    outside.parent.chmod(0o555)
+    dc.hc_bin.parent.chmod(0o755)
+    dc.hc_bin.chmod(0o755)
+    dc.hc_bin.unlink()
+    dc.hc_bin.symlink_to(outside)
+    dc.hc_bin.parent.chmod(0o555)
+    try:
+        # The kernel names the copy the link resolves to; a process table
+        # may also name the link.
+        dc.start_core(exe=str(outside) if exe_seen == "copy" else str(dc.hc_bin), installed_by="system package manager")
+        code, lines = dc.run("hc-core")
+        assert code >= 1, lines
+        assert "the core's hc came from system package manager, which updates it outside the pin" in lines, lines
+    finally:
+        outside.parent.chmod(0o755)
+
+
+def _install_older(dc: DoctorCity, version: str, *, record: bool = True) -> Path:
+    """Lay out ``version`` as an earlier ``gc herdr-core install`` left it, before the pin moved."""
+    binary = dc.install_root / version / "herdr-core"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(STUB)
+    if record:
+        doc = {
+            "version": version,
+            "target": host_target(),
+            "archive_sha256": "0" * 64,
+            "binary_sha256": hashlib.sha256(STUB).hexdigest(),
+            "installed_ms": 1,
+        }
+        (binary.parent / "install.json").write_text(json.dumps(doc))
+        (binary.parent / "install.json").chmod(0o444)
+    binary.chmod(0o555)
+    binary.parent.chmod(0o555)
+    return binary
+
+
+def test_hc_core_names_an_older_pack_install_and_upgrade(dc: DoctorCity) -> None:
+    """After the pin moved and before `gc herdr-core upgrade`, the core runs
+    a build the pack installed earlier: hc reports it as from a system
+    package manager, but it is the pack's own, and upgrade is the fix."""
+    dc.install_pinned()
+    dc.run_city()
+    older = _install_older(dc, "0.1.20")
+    dc.start_core(version="0.1.20", exe=str(older), installed_by="system package manager")
+    code, lines = dc.run("hc-core")
+    assert code == 1, lines
+    assert not any("package manager" in line for line in lines), lines
+    assert (
+        f"the core runs herdr-core 0.1.20 from an older install of the pack ({older}), not the pin's 0.1.19: run `gc herdr-core upgrade`"
+        in lines
+    ), lines
+
+
+def test_hc_core_does_not_take_an_unrecorded_older_directory_for_the_packs(dc: DoctorCity) -> None:
+    dc.install_pinned()
+    dc.run_city()
+    older = _install_older(dc, "0.1.20", record=False)
+    dc.start_core(version="0.1.20", exe=str(older), installed_by="system package manager")
+    code, lines = dc.run("hc-core")
+    assert code >= 1, lines
+    assert "the core's hc came from system package manager, which updates it outside the pin" in lines, lines
+    assert not any("older install of the pack" in line for line in lines), lines
+
+
+def test_hc_core_warns_when_an_operators_hc_bin_comes_from_a_package_manager(dc: DoctorCity) -> None:
+    dc.install_pinned()
+    dc.run_city()
+    operator = dc.tmp / "opt" / "bin" / "herdr-core"
+    operator.parent.mkdir(parents=True)
+    operator.write_bytes(STUB)
+    operator.chmod(0o555)
+    operator.parent.chmod(0o555)
+    try:
+        pack_config(dc, {"hc_bin": str(operator), "allow_unpinned": True})
+        dc.start_core(exe=str(operator), installed_by="system package manager")
+        code, lines = dc.run("hc-core")
+        assert code >= 1, lines
+        assert "the core's hc came from system package manager, which updates it outside the pin" in lines, lines
+    finally:
+        operator.parent.chmod(0o755)
 
 
 def test_hc_core_warns_when_the_core_differs_from_the_pin(dc: DoctorCity) -> None:
@@ -357,6 +528,32 @@ def test_hc_core_errors_on_a_foreign_core(dc: DoctorCity) -> None:
     assert code == 2
     assert lines[0].startswith("city core was started outside the pack: run `gc herdr-core restart-core`")
     assert "OPENAI_API_KEY" in lines[0] and "sk-secret-value" not in "\n".join(lines)
+
+
+def test_hc_core_passes_for_the_core_the_pack_started_whatever_its_environment_reads(dc: DoctorCity) -> None:
+    # hc's core on macOS runs as a launchd job with launchd's environment;
+    # the pack knows it by the identity it recorded when its hc started it.
+    from fakehc.procfs import add_boot
+
+    from gc_runtime_herdr_core.herdrcore import coreid
+
+    dc.install_pinned()
+    dc.run_city()
+    launchd = {"HOME": "/Users/u", "PATH": "/usr/bin:/bin", "SHELL": "/bin/zsh", "XPC_SERVICE_NAME": "0"}
+    ready = f"/tmp/hc-launchd-4242-{time.time_ns()}-{'a' * 32}/ready"
+    fake = dc.start_core(environ=launchd, argv=[str(dc.hc_bin), "--hc-launchd", ready])
+    add_boot(dc.proc, "boot-1")
+    code, lines = dc.run("hc-core")
+    assert code == 2 and "restart-core" in lines[0], lines
+    ctx = admin_context(dc.env, admin_host(dc.env, sys.executable), name="t", deadline_s=5, cancel=CancelToken())
+    core_id = ctx.client().server_status().core.id
+    coreid.write(ctx, coreid.CoreIdentity(pid=CORE_PID, start="1000", boot="boot-1", core_id=core_id))
+    code, lines = dc.run("hc-core")
+    assert (code, lines[0]) == (0, "the city's core runs herdr-core 0.1.19"), lines
+    coreid.write(ctx, coreid.CoreIdentity(pid=CORE_PID, start="999", boot="boot-1", core_id=core_id))
+    code, lines = dc.run("hc-core")
+    assert code == 2 and "restart-core" in lines[0], lines
+    assert fake.call_count("server.stop") == 0
 
 
 def test_hc_core_errors_on_a_core_running_another_binary(dc: DoctorCity) -> None:

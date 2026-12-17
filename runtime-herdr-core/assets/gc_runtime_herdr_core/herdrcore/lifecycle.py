@@ -1,7 +1,12 @@
-"""start, stop and kill-object.
+"""start, stop and kill-object, and what ``provision`` and ``launch`` share
+with ``start`` (:mod:`.unwelded`).
 
 **start** (welded: gc's ``start`` both prepares the box and launches the
-agent):
+agent). A gc from gastownhall/gascity#9226 on un-welds it for this pack
+(``proc.provision`` with ``proc.launch``): ``provision`` runs steps 1 to 3
+and ``launch`` step 4 (:func:`create`, which both use) with no first turn.
+The welded start is kept, first turn included, for every gc without that
+change and for a current gc whose handshake read failed:
 
 1. Start or check the city's core (:func:`.core.ensure_core`); a core the
    pack did not start is refused.
@@ -16,7 +21,14 @@ agent):
    record's creation when neither takes it, so an older record is then not
    refused at all); then it warns, removes that record and goes ahead beside
    them.
-3. Unlocked: stage the start config's files and run ``pre_start`` (fatal).
+3. Unlocked: stage the start config's files and run ``pre_start`` (fatal),
+   each command within :data:`SETUP_TIMEOUT_S`. Only what the config
+   carries: this pack declares ``fs.host``, so gc does this host work
+   itself (each command within its ``[session] setup_timeout``, 10 s by
+   default) and leaves those fields out, and nothing is done here; a gc
+   older than ``fs.host`` (gastownhall/gascity#9023), or one whose cached
+   handshake predates the declaration, sends them, and so does a current
+   gc when it cannot read whether a live box holds the name.
 4. Under the lock again, re-checked: write the incarnation's metadata
    (identity first, observe.v1 rule 5), the shims and a spawn file, then
    ``terminal.run`` the launcher and label the pid. The run is sent once: hc
@@ -30,9 +42,12 @@ agent):
    created: a recycled one) but the box stays, its token unscanned, for
    gc's stop. A created terminal hc no longer holds is still looked for by
    its token before its metadata goes.
-5. Unlocked: ``session_setup`` and the setup script (warnings only), then the
-   first turn. A cancel or failure from here on leaves the box, for gc stops
-   the box a failed start leaves. ``session_live`` (tmux theming and
+5. Unlocked: ``session_setup`` and the setup script, when the config
+   carries them (warnings only), then the first turn. (Under ``fs.host`` gc
+   runs ``session_setup`` itself once ``start`` returns, so after the first
+   turn; run here, for a config that carries it, it comes before it.)
+   A cancel or failure from here on leaves the box, for gc stops the box a
+   failed start leaves. ``session_live`` (tmux theming and
    keybindings) is never run:
    ``start`` warns that it is not applied. The first turn: once the agent is
    ready (its prompt, read as gc reads it, see :mod:`.readiness`; else its
@@ -65,8 +80,9 @@ parent exits) while the agent still runs, every child once the agent is
 gone. So whatever the record's state, the incarnation's processes are also
 found by its ``GC_INSTANCE_TOKEN`` in their environment, and each of them
 dies, one the agent meant to outlive it too. That is wider than gc's orphan
-sweep, which ends only orphan roots of sessions gc no longer runs (and does
-not run for this pack): a shared per-user daemon first started from inside
+sweep, which for this pack ends only leftovers adopted by init or the
+user's subreaper, of sessions that are closed or stopped with no live box
+under their name: a shared per-user daemon first started from inside
 the box (a Bazel or Gradle server, an ssh ControlMaster, a gpg-agent)
 carries the token and dies with it, by design. One started
 during the kill (a TERM handler's ``setsid`` child) was in no capture, so
@@ -84,6 +100,15 @@ table cannot be read (hc's kill still happens), the op exits 1
 retry (the next stop or start, or a corpse kill) finds what is left by the
 token. A process whose environment does not carry the token, or cannot be
 read, is not found that way.
+
+**stop** first drops the name's provision record (:mod:`.provisioned`),
+under the name's lock and with the core down too, so a stop between
+``provision`` and ``launch`` wins.
+
+**stop** with the core not answering and nothing of it running (no holder
+of its socket, no core process, as after ``server-stop``) reads no record and
+starts no core: the name's incarnations are ended by the pid, start time and
+token their metadata keeps (:func:`.server.sweep_without_core`).
 """
 
 from __future__ import annotations
@@ -92,27 +117,29 @@ import os
 import shutil
 import sys
 import time
-from dataclasses import dataclass, replace
-from typing import Callable, Dict, Final, Iterable, List, Mapping, Optional, Set, Tuple, Union
+from typing import Callable, Dict, Final, FrozenSet, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
 from ..hc.client import HcClient
-from ..hc.errors import HcCancelled, HcError, HcProtocolError, HcRpcError
+from ..hc.errors import HcCancelled, HcError, HcProtocolError, HcRpcError, HcUnreachable
 from ..hc.types import RunSpec, Terminal
 from ..rpp.cancel import Cancelled
 from ..rpp.exitcodes import ExitCode
 from ..rpp.flock import LockTimeout
+from ..rpp.frozen import frozen, replace
 from ..rpp.jsonval import JsonObject, JsonShapeError, dumps, loads
 from ..rpp.ops import OpError, OpResult
+from ..rpp.outcome import InputOutcome
 from ..rpp.statedir import StateDirError
 from ..rpp.wire import KillOutcome, StartConfig, WireError, parse_kill_object_request, parse_start_config
-from . import activity, shim, spawnfile
+from . import activity, provisioned, shim, spawnfile
 from .appvis import app_labels
 from .attach import attached, viewer_targets
 from .command import run_bounded
 from .config import read_pack_config, read_private_file, write_private_file
 from .context import OpContext
 from .core import core_env, ensure_core
-from .envplan import STRIPPED, scope_env, scope_prefix
+from .corescan import nothing_runs
+from .envplan import STRIPPED, scope_env, scope_prefix, with_gc_home
 from .metastore import Meta, MetaError, seed
 from .naming import LABEL_OBJ, LABEL_PID, LABEL_REFUSED, LABEL_SESSION, new_object_nonce, session_labels, terminal_name
 from .procs import (
@@ -126,11 +153,13 @@ from .procs import (
     is_launching,
     kill_captured,
     scan_environ,
+    scan_environ_any,
     subtree,
 )
 from .readiness import delays_first_turn, shows_ready_prompt, withholds_first_turn
+from .provisioned import SessionSteps, steps_of
 from .reads import agent_state, list_city, meta_store, session_arg, unreachable
-from .records import box_object, is_intact, newest, object_of
+from .records import box_object, is_intact, newest, newest_first, object_of
 from .staging import StagingError, stage
 
 INSTANCE_TOKEN_KEY: Final = "GC_INSTANCE_TOKEN"
@@ -170,6 +199,9 @@ START_REFUSAL_LIMIT_MS: Final = 15 * 60 * 1000
 survive (one unkillable, one respawned from outside the kill, a process
 table that cannot be read); a start after that warns and goes ahead."""
 REFUSED_SINCE_KEY: Final = "GC_HERDR_CORE_START_REFUSED_SINCE_MS"
+PER_INCARNATION_KEYS: Final = frozenset({STARTUP_UNCONFIRMED_KEY, REFUSED_SINCE_KEY})
+"""The pack's own metadata keys about one incarnation, never carried to the
+next by a replacing ``launch``."""
 FIRST_REFUSAL: Final = "the first refusal"
 CREATED: Final = "the earlier incarnation's creation, as no refusal can be recorded for it"
 """What a refused start's limit counts from (:func:`_refused_since`), as its message names it."""
@@ -239,22 +271,36 @@ def _own_root(snapshot: Snapshot, record: Terminal) -> Optional[Proc]:
     return snapshot.get(record.pid) if record.pid is not None and record.is_live else None
 
 
+def fenced(snapshot: Snapshot, own: Iterable[Proc]) -> Set[int]:
+    """What no kill signals: infrastructure (city infrastructure and tmux,
+    each with its whole subtree, :func:`.procs.fenced_pids`) and this
+    process. ``own`` are the programs the kill ends, as first captured: a
+    tmux server above one fences none of its tree while its pid still runs
+    that process (a pid reused since, a tmux pane's, is fenced as every
+    pane is). Every kill of a program (``stop``'s, a rollback's,
+    ``server-stop``'s with or without the core) and every rescan after it
+    fences through here. One exception: ``server-stop`` ends the city's own
+    idle holders directly, matched by their exact ``hold --socket`` argv
+    with the city's socket prefix (never a tmux or infrastructure process)."""
+    still: Set[int] = set()
+    for root in own:
+        current = snapshot.get(root.pid)
+        if current is not None and bool(root.start) and current.start == root.start:
+            still.add(root.pid)
+    return set(fenced_pids(snapshot, own=still)) | {os.getpid()}
+
+
 def _never_killed(snapshot: Snapshot, record: Terminal, protected: Iterable[Terminal], own: Optional[Proc]) -> Set[int]:
-    """Infrastructure (city infrastructure and tmux, each with its whole
-    subtree), this process, and every other intact incarnation's tree.
-    ``own`` is the record's program as first captured: a tmux server above
-    it fences none of its tree while its pid still runs that process (a
-    pid reused since, a tmux pane's, is fenced as every pane is)."""
-    current = None if own is None else snapshot.get(own.pid)
-    same = own is not None and current is not None and bool(own.start) and current.start == own.start
-    keep: Set[int] = set(fenced_pids(snapshot, own=own.pid if same and own is not None else None)) | {os.getpid()}
+    """:func:`fenced` (``own`` the record's program as first captured), and
+    every other intact incarnation's tree."""
+    keep = fenced(snapshot, () if own is None else (own,))
     for other in protected:
         if other.address != record.address and other.pid is not None and is_intact(other):
             keep.update(p.pid for p in subtree(snapshot, other.pid))
     return keep
 
 
-def _reap(ctx: OpContext, snapshot: Snapshot, captured: List[Proc], keep: Set[int], wait: Callable[[float], None]) -> List[str]:
+def reap(ctx: OpContext, snapshot: Snapshot, captured: List[Proc], keep: Set[int], wait: Callable[[float], None]) -> List[str]:
     """Kill what was captured, less ``keep``; returns what may survive."""
     problems: List[str] = []
     targets, unsure = kill_targets(snapshot, captured, keep=keep)
@@ -266,27 +312,27 @@ def _reap(ctx: OpContext, snapshot: Snapshot, captured: List[Proc], keep: Set[in
     return problems
 
 
-def _rescan(
-    ctx: OpContext, record: Terminal, own: Optional[Proc], token: str, protected: List[Terminal], wait: Callable[[float], None]
+def rescan(
+    ctx: OpContext, tokens: FrozenSet[str], keep_of: Callable[[Snapshot], Set[int]], wait: Callable[[float], None]
 ) -> List[str]:
-    """Kill what carries ``token`` now, fenced afresh as the first kill was,
-    until a scan finds nothing; returns what may survive, as does a carrier
-    still found after :data:`RESCANS` kills."""
+    """Kill what carries one of ``tokens`` now, less ``keep_of`` the fresh
+    snapshot, until a scan finds nothing; returns what may survive, as does
+    a carrier still found after :data:`RESCANS` kills."""
     kills = 0
     while True:
         try:
             snapshot = ctx.host.procs.snapshot()
         except ProcError as err:
             return [f"cannot read the process table ({err})"]
-        keep = _never_killed(snapshot, record, protected, own)
-        found = [p for p in scan_environ(ctx.host.procs, snapshot, INSTANCE_TOKEN_KEY, token) if p.pid not in keep]
+        keep = keep_of(snapshot)
+        found = [p for p in scan_environ_any(ctx.host.procs, snapshot, INSTANCE_TOKEN_KEY, tokens) if p.pid not in keep]
         if not found:
             return []
         if kills == RESCANS:
             # No "token" in the text: the redactor takes the word after it for a secret.
             return ["still respawning after the kill: " + ", ".join(str(p.pid) for p in found[:8])]
         kills += 1
-        problems = _reap(ctx, snapshot, found, keep, wait)
+        problems = reap(ctx, snapshot, found, keep, wait)
         if problems:
             return problems
 
@@ -300,16 +346,18 @@ def kill_incarnation(
     protected: Iterable[Terminal] = (),
     pause: Optional[Callable[[float], None]] = None,
     remover: Optional[Callable[[], HcClient]] = None,
+    remove: bool = True,
 ) -> List[str]:
-    """End ``record``'s program tree, then remove the record; returns what may
-    survive. While anything may, the record stays (and the caller keeps its
-    metadata), so the next stop, kill or start finds what is left by the
-    instance token. A process the kill itself started (a TERM handler's
-    ``setsid`` child) was in no capture: before the record goes, the token
-    is scanned for again. ``pause`` waits between checks (default: the op's,
-    which a cancel ends); ``remover`` gives the client that removes the
-    record once the process work is done (default: ``client``), so a
-    rollback's short budget is not spent by the scans before it."""
+    """End ``record``'s program tree, then remove the record (unless not
+    ``remove``); returns what may survive. While anything may, the record
+    stays (and the caller keeps its metadata), so the next stop, kill or
+    start finds what is left by the instance token. A process the kill
+    itself started (a TERM handler's ``setsid`` child) was in no capture:
+    before the record goes, the token is scanned for again. ``pause`` waits
+    between checks (default: the op's, which a cancel ends); ``remover``
+    gives the client that removes the record once the process work is done
+    (default: ``client``), so a rollback's short budget is not spent by the
+    scans before it."""
     wait = ctx.request.cancel.pause if pause is None else pause
     others = list(protected)
     token = "" if meta is None else meta.values.get(INSTANCE_TOKEN_KEY, "")
@@ -323,12 +371,12 @@ def kill_incarnation(
     own = None if snapshot is None else _own_root(snapshot, record)
     kill_error = _hc_kill(client, record)
     if snapshot is not None:
-        problems += _reap(ctx, snapshot, captured, _never_killed(snapshot, record, others, own), wait)
+        problems += reap(ctx, snapshot, captured, _never_killed(snapshot, record, others, own), wait)
     if kill_error is not None:
         raise kill_error  # the tree is dead either way; the record stays for the next try
     if not problems and token:
-        problems = _rescan(ctx, record, own, token, others, wait)
-    if not problems:
+        problems = rescan(ctx, frozenset({token}), lambda now: _never_killed(now, record, others, own), wait)
+    if not problems and remove:
         _remove_record(client if remover is None else remover(), record, wait)
     return problems
 
@@ -351,7 +399,8 @@ def kill_targets(snapshot: Snapshot, captured: List[Proc], *, keep: Set[int]) ->
     return signal, unsure
 
 
-def _forget(ctx: OpContext, obj: Optional[str]) -> None:
+def forget(ctx: OpContext, obj: Optional[str]) -> None:
+    """Drop an ended incarnation's metadata and activity."""
     if obj is None:
         return
     try:
@@ -371,7 +420,7 @@ def _read_meta(ctx: OpContext, record: Terminal) -> Optional[Meta]:
         return None
 
 
-@dataclass
+@frozen
 class _Refusals:
     """A start's recycle: what may survive a record the start goes ahead
     beside, and when each record still refused stops being refused (ms),
@@ -381,24 +430,30 @@ class _Refusals:
     until_ms: List[Tuple[int, str]]
 
 
-def _recycle(ctx: OpContext, client: HcClient, records: List[Terminal], *, refusals: Optional[_Refusals] = None) -> List[str]:
+def _recycle(
+    ctx: OpContext, client: HcClient, records: List[Terminal], *, refusals: Optional[_Refusals] = None, keep: bool = False
+) -> List[str]:
     """End and remove ``records``; every other live box of the city is
     protected. Returns what may survive: that record stays, and so does its
     metadata. With ``refusals`` (a start's), a record whose processes have
     kept surviving for :data:`START_REFUSAL_LIMIT_MS` is removed all the same,
-    and what may survive it is reported there instead."""
+    and what may survive it is reported there instead. With ``keep`` (a
+    replacing ``launch``'s), each record is ended but neither it nor its
+    metadata is removed: the caller removes them once the new incarnation's
+    terminal exists, so the name is never listed absent in between."""
     if not records:
         return []
     city = list_city(client, ctx, finished=False)
     problems: List[str] = []
     for record in records:
         meta = _read_meta(ctx, record)
-        survived = kill_incarnation(ctx, client, record, meta, protected=city)
+        survived = kill_incarnation(ctx, client, record, meta, protected=city, remove=not keep)
         if survived and refusals is not None:
             since, anchor = _refused_since(ctx, client, record, meta)
             until = since + START_REFUSAL_LIMIT_MS
             if ctx.host.now_ms() >= until:
-                _remove_record(client, record, ctx.request.cancel.pause)
+                if not keep:
+                    _remove_record(client, record, ctx.request.cancel.pause)
                 refusals.abandoned.extend(survived)
                 survived = []
             else:
@@ -406,7 +461,8 @@ def _recycle(ctx: OpContext, client: HcClient, records: List[Terminal], *, refus
         if survived:
             problems += survived
             continue
-        _forget(ctx, object_of(record))
+        if not keep:
+            forget(ctx, object_of(record))
     return problems
 
 
@@ -449,12 +505,15 @@ def _utc(ms: int) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ms / 1000))
 
 
-def _recycle_before_start(ctx: OpContext, client: HcClient, name: str, records: List[Terminal], warnings: List[str]) -> None:
+def recycle_before_start(
+    ctx: OpContext, client: HcClient, name: str, records: List[Terminal], warnings: List[str], *, keep: bool = False
+) -> None:
     """Recycle ``records`` for a new incarnation, which never runs beside an
     earlier one's processes, unless they have kept surviving for
-    :data:`START_REFUSAL_LIMIT_MS`: the start then warns and goes ahead."""
+    :data:`START_REFUSAL_LIMIT_MS`: the start then warns and goes ahead.
+    With ``keep``, the records are ended but stay (:func:`_recycle`)."""
     refusals = _Refusals(abandoned=[], until_ms=[])
-    survived = _recycle(ctx, client, records, refusals=refusals)
+    survived = _recycle(ctx, client, records, refusals=refusals, keep=keep)
     if refusals.abandoned:
         warnings.append(
             f"started {name!r} beside an earlier incarnation's processes, which may still run: " + "; ".join(refusals.abandoned)
@@ -477,14 +536,28 @@ def op_stop(ctx: OpContext) -> OpResult:
     client = ctx.client()
     try:
         with ctx.name_lock(name, shared=False):
+            provisioned.drop(ctx, name)  # first, core or not: a stop between provision and launch wins
             records = list_city(client, ctx, name)
             problems = _recycle(ctx, client, records)
     except HcError as err:
-        unreachable(ctx, err)
-        raise OpError(f"cannot stop {name!r}: {err}") from None
+        if not (isinstance(err, HcUnreachable) and nothing_runs(ctx)):
+            unreachable(ctx, err)
+            raise OpError(f"cannot stop {name!r}: {err}") from None
+        problems = _stop_without_core(ctx, name)
     if problems:
         return OpResult.fail(f"stopped {name!r}, but descendants may survive (the box stays for a retry): " + "; ".join(problems))
     return OpResult.ok()
+
+
+def _stop_without_core(ctx: OpContext, name: str) -> List[str]:
+    """``stop`` while the core does not answer and nothing of it runs (as
+    after ``server-stop``): no record can be read and no box runs, so the
+    name's incarnations are ended by what the pack keeps for them (pid and
+    start time, instance token), and no core is started for it."""
+    from .server import sweep_without_core  # it builds on this module's kill
+
+    with ctx.name_lock(name, shared=False):
+        return sweep_without_core(ctx, session=name, end_holders=False)
 
 
 # --- kill-object --------------------------------------------------------------------------------
@@ -540,7 +613,7 @@ def _kill_object(ctx: OpContext, client: HcClient, name: str, address: str, crea
     problems = kill_incarnation(ctx, client, record, meta, protected=list_city(client, ctx, finished=False))
     if problems:
         return OpResult.fail("killed, but descendants may survive (the box stays for a retry): " + "; ".join(problems))
-    _forget(ctx, object_of(record))
+    forget(ctx, object_of(record))
     return "killed"
 
 
@@ -587,7 +660,7 @@ def _systemd_run(ctx: OpContext) -> Optional[str]:
     return shutil.which("systemd-run", path="/usr/bin:/bin:/usr/local/bin")
 
 
-@dataclass(frozen=True)
+@frozen
 class CoreProcess:
     """The core process a probe ran under: its pid and start time."""
 
@@ -684,25 +757,15 @@ def _user_scope(
     return scope
 
 
-def _spawn_dir(ctx: OpContext) -> str:
-    override = ctx.env.get(spawnfile.ROOT_ENV, "") if ctx.test else ""
-    return spawnfile.directory(ctx.paths.city_id, override=override or None)
-
-
-def sweep_spawn_files(ctx: OpContext) -> None:
-    """Every op's housekeeping: spawn files a killed start left behind."""
-    try:
-        spawnfile.sweep(_spawn_dir(ctx))
-    except (OSError, StateDirError):
-        pass
-
-
 def _launcher_argv(ctx: OpContext, spawn_path: str) -> List[str]:
     launcher = os.path.join(ctx.host.pack_dir, "assets", "bin", "gc-herdr-core-launch")
     return [ctx.host.python, "-I", "-S", launcher, spawn_path]
 
 
-def _check_name(records: List[Terminal], name: str, fresh_only: bool) -> Optional[OpResult]:
+def check_name(records: List[Terminal], name: str, fresh_only: bool) -> Optional[OpResult]:
+    """A start's (or ``provision``'s) refusal of a name: exit 73 for a
+    ``fresh_only`` one finding any record, "already exists" for a live
+    intact incarnation."""
     if records and fresh_only:
         return OpResult.fail(f'session "{name}" already exists (fresh_only)', ExitCode.FRESH_COLLISION)
     current = newest(records, name)
@@ -726,16 +789,9 @@ def op_start(ctx: OpContext) -> OpResult:
         raise OpError(f"cannot start {name!r}: {err}") from None
 
 
-def _start(ctx: OpContext, name: str, cfg: StartConfig) -> OpResult:
-    hc_bin = ensure_core(ctx)
-    client = ctx.client()
-    warnings: List[str] = []
-    with ctx.name_lock(name, shared=False):
-        records = list_city(client, ctx, name)
-        refused = _check_name(records, name, cfg.fresh_only)
-        if refused is not None:
-            return refused
-        _recycle_before_start(ctx, client, name, records, warnings)
+def prepare(ctx: OpContext, cfg: StartConfig, warnings: List[str]) -> None:
+    """Stage the config's files and run its ``pre_start`` (fatal), unlocked:
+    only what the config carries (see the module's step 3)."""
     try:
         warnings += stage(cfg, cfg.env.get("GC_PROVIDER", ""))
     except StagingError as err:
@@ -745,28 +801,33 @@ def _start(ctx: OpContext, name: str, cfg: StartConfig) -> OpResult:
         failed = _run_setup(ctx, command, pre_env, _setup_cwd(cfg))
         if failed is not None:
             raise OpError(f"pre_start[{index}] {failed}")
-    record, scoped = _create(ctx, client, hc_bin, name, cfg, warnings)
+
+
+def _start(ctx: OpContext, name: str, cfg: StartConfig) -> OpResult:
+    hc_bin = ensure_core(ctx)
+    client = ctx.client()
+    warnings: List[str] = []
+    with ctx.name_lock(name, shared=False):
+        records = list_city(client, ctx, name)
+        refused = check_name(records, name, cfg.fresh_only)
+        if refused is not None:
+            return refused
+        recycle_before_start(ctx, client, name, records, warnings)
+    prepare(ctx, cfg, warnings)
+
+    def plan(records: List[Terminal]) -> Plan:
+        refused = check_name(records, name, cfg.fresh_only)
+        if refused is not None:
+            raise OpError(refused.message, refused.code)
+        recycle_before_start(ctx, client, name, records, warnings)
+        return Plan(meta=seed(name, cfg.env, work_dir=cfg.work_dir), replaced=[])
+
+    record, scoped = create(ctx, client, hc_bin, name, cfg, warnings, plan)
     # A failure or a cancel from here on leaves the box, as a dead one stays
     # (_fail_if_ended): gc stops the box of a start that failed (gascity
     # internal/runtime/exec/exec.go cleanupAfterStartFailure).
-    waited = _await_agent(ctx, record, cfg)
-    if waited is not None:
-        warnings.append(waited)
-    try:
-        _fail_if_ended(client, record, cfg)
-    except OpError:
-        if scoped:
-            _forget_probe(ctx)  # the launch disproved the probe's success
-        raise
-    setup_env = _setup_env(ctx, cfg.env, {"GC_SESSION": name})
-    for index, command in enumerate(cfg.session_setup):
-        failed = _run_setup(ctx, command, setup_env, _setup_cwd(cfg))
-        if failed is not None:
-            warnings.append(f"session_setup[{index}] {failed}")
-    if cfg.session_setup_script:
-        failed = _run_setup(ctx, cfg.session_setup_script, setup_env, _setup_cwd(cfg))
-        if failed is not None:
-            warnings.append(f"session_setup_script {failed}")
+    await_launched(ctx, client, record, cfg, scoped, warnings)
+    run_session_steps(ctx, name, cfg.env, steps_of(cfg), warnings)
     if cfg.nudge:
         failed = first_turn(ctx, client, name, record, cfg)
         if failed is not None:
@@ -776,36 +837,87 @@ def _start(ctx: OpContext, name: str, cfg: StartConfig) -> OpResult:
     return OpResult(ExitCode.OK, b"", "; ".join(warnings))
 
 
-def _create(
-    ctx: OpContext, client: HcClient, hc_bin: str, name: str, cfg: StartConfig, warnings: List[str]
+def await_launched(ctx: OpContext, client: HcClient, record: Terminal, cfg: StartConfig, scoped: bool, warnings: List[str]) -> None:
+    """Wait for the agent (:func:`_await_agent`), then fail when it already
+    ended (:func:`_fail_if_ended`); the box stays either way."""
+    waited = _await_agent(ctx, record, cfg)
+    if waited is not None:
+        warnings.append(waited)
+    try:
+        _fail_if_ended(client, record, cfg)
+    except OpError:
+        if scoped:
+            _forget_probe(ctx)  # the launch disproved the probe's success
+        raise
+
+
+def run_session_steps(ctx: OpContext, name: str, env: Mapping[str, str], steps: Optional[SessionSteps], warnings: List[str]) -> None:
+    """``session_setup``, then ``session_setup_script``, with ``GC_SESSION``
+    set; a failure is a warning."""
+    if steps is None:
+        return
+    setup_env = _setup_env(ctx, env, {"GC_SESSION": name})
+    cwd = steps.work_dir if steps.work_dir and os.path.isdir(steps.work_dir) else "/"
+    for index, command in enumerate(steps.session_setup):
+        failed = _run_setup(ctx, command, setup_env, cwd)
+        if failed is not None:
+            warnings.append(f"session_setup[{index}] {failed}")
+    if steps.session_setup_script:
+        failed = _run_setup(ctx, steps.session_setup_script, setup_env, cwd)
+        if failed is not None:
+            warnings.append(f"session_setup_script {failed}")
+
+
+@frozen
+class Plan:
+    """What a create writes, decided under the name's lock from the name's
+    records: the new incarnation's metadata, and the earlier records it
+    replaces, already ended, which are removed once its terminal exists."""
+
+    meta: Meta
+    replaced: List[Terminal]
+
+
+Planner = Callable[[List[Terminal]], Plan]
+"""Checks the name's records (finished ones too) and ends what the new
+incarnation replaces; raises :class:`OpError` to refuse."""
+
+
+def check_work_dir(cfg: StartConfig) -> None:
+    """Refuse a config whose ``work_dir`` is not an existing directory once
+    staging and ``pre_start`` are done."""
+    if cfg.work_dir and not os.path.isdir(cfg.work_dir):
+        raise OpError("work_dir is not an existing directory after staging and pre_start")
+
+
+def create(
+    ctx: OpContext, client: HcClient, hc_bin: str, name: str, cfg: StartConfig, warnings: List[str], plan: Planner
 ) -> Tuple[Terminal, bool]:
-    """Create the incarnation; returns its record and whether it was launched in a scope."""
+    """Create the incarnation under the name's lock, as ``plan`` decides;
+    returns its record and whether it was launched in a scope. The name's
+    provision record, if any, is consumed once the metadata is written."""
     store = meta_store(ctx)
     with ctx.name_lock(name, shared=False):
-        records = list_city(client, ctx, name)
-        refused = _check_name(records, name, cfg.fresh_only)
-        if refused is not None:
-            raise OpError(refused.message, refused.code)
-        _recycle_before_start(ctx, client, name, records, warnings)
-        if cfg.work_dir and not os.path.isdir(cfg.work_dir):
-            raise OpError("work_dir is not an existing directory after staging and pre_start")
+        decided = plan(list_city(client, ctx, name))
+        check_work_dir(cfg)
         visible = app_labels(read_pack_config(ctx.pack_state).app_visibility, ctx.paths.city_id, name, cfg.env)
         obj = new_object_nonce()
-        store.write(obj, seed(name, cfg.env, work_dir=cfg.work_dir))
+        store.write(obj, decided.meta)
         spawn_path = ""
         created: Optional[Terminal] = None
         pending = False
         try:
+            provisioned.drop(ctx, name)
             shim.install(ctx.shim_dir, pack_dir=ctx.host.pack_dir, python=ctx.host.python, hc_bin=hc_bin, env=ctx.paths.discovery_env())
             scope = _user_scope(ctx, client, hc_bin, cfg.env, warnings)
             spawn = spawnfile.SpawnSpec(
-                env=cfg.env,
+                env=with_gc_home(cfg.env, ctx.env),
                 command=cfg.command,
                 work_dir=cfg.work_dir,
                 shim_dir=ctx.shim_dir,
                 scope=scope,
             )
-            spawn_path = spawnfile.create(_spawn_dir(ctx), obj, spawn)
+            spawn_path = spawnfile.create(spawnfile.spawn_dir(ctx), obj, spawn)
             spec = RunSpec(
                 argv=tuple(_launcher_argv(ctx, spawn_path)),
                 cwd=cfg.work_dir or ctx.host.home(),
@@ -830,14 +942,79 @@ def _create(
                 if not found:
                     raise
                 created = found[0]
-            if created.pid is not None:
-                created = client.label(created.address, {LABEL_PID: str(created.pid)})
-            return created, scope is not None
+            pid = created.pid
+            if pid is not None:
+                created = client.label(created.address, {LABEL_PID: str(pid)})
+                _record_program(ctx, obj, pid)
         except BaseException:
             if spawn_path:
                 spawnfile.remove(spawn_path)  # a run hc still starts late finds nothing to launch
             _undo(ctx, created, obj, pending=pending)
             raise
+        _remove_replaced(ctx, client, decided.replaced)
+        return created, scope is not None
+
+
+def _remove_replaced(ctx: OpContext, client: HcClient, replaced: List[Terminal]) -> None:
+    """Remove the records a new incarnation replaced, and forget their
+    metadata and activity, best effort: a record left is finished, and the
+    next start or stop of the name recycles it."""
+    for record in replaced:
+        try:
+            _remove_record(client, record, ctx.request.cancel.pause)
+        except (HcError, Cancelled):
+            continue
+        forget(ctx, object_of(record))
+
+
+def await_ended(ctx: OpContext, client: HcClient, records: List[Terminal]) -> None:
+    """Wait until hc lists none of ``records`` live (it frees their name for
+    the new terminal); exit 1 when one still is after :data:`RM_WAIT_S`."""
+    end = time.monotonic() + RM_WAIT_S
+    for record in records:
+        while True:
+            current = _current(client, record)
+            if not current or not current[0].is_live:
+                break
+            if time.monotonic() >= end:
+                raise OpError(f"the earlier incarnation's terminal {record.address} still runs after its kill")
+            ctx.request.cancel.pause(0.05)
+
+
+def carried_values(ctx: OpContext, records: List[Terminal]) -> Dict[str, str]:
+    """The metadata values of the newest of ``records`` that has metadata,
+    less the pack's own per-incarnation keys: a warm box keeps its metadata
+    across a launch, as tmux keeps it across a respawn."""
+    for record in newest_first(records):
+        meta = _read_meta(ctx, record)
+        if meta is not None:
+            return {k: v for k, v in meta.values.items() if k not in PER_INCARNATION_KEYS}
+    return {}
+
+
+def _record_program(ctx: OpContext, obj: str, pid: int) -> None:
+    """Keep the program's pid and start time, with the boot the start time
+    counts from, in the incarnation's metadata: when the core does not
+    answer, they find the program without its record (:mod:`.server`). The
+    start time is left empty when the process table cannot be read, when
+    the program already ended, or when the boot cannot be told. The box runs
+    either way: metadata that cannot be read or written leaves the pid
+    unrecorded (the instance token and the launcher still find the program),
+    never a failed start."""
+    try:
+        store = meta_store(ctx)
+        meta = store.read(obj)
+        if meta is None:
+            return
+        try:
+            proc = ctx.host.procs.snapshot().get(pid)
+        except ProcError:
+            proc = None
+        boot = ctx.host.procs.boot()
+        start = "" if proc is None or proc.opaque or boot is None else proc.start
+        store.write(obj, meta.with_program(pid, start, boot or ""))
+    except (MetaError, StateDirError, OSError):
+        return
 
 
 def _undo(ctx: OpContext, created: Optional[Terminal], obj: str, *, pending: bool) -> None:
@@ -889,7 +1066,7 @@ def _undo(ctx: OpContext, created: Optional[Terminal], obj: str, *, pending: boo
     if pending and not targets:
         return
     try:
-        _forget(ctx, obj)
+        forget(ctx, obj)
     except (OSError, StateDirError):
         pass
 
@@ -922,7 +1099,7 @@ def _reap_trees(ctx: OpContext, targets: List[Terminal]) -> None:
         if started is None or started > record.created_ms + ROOT_START_SLACK_MS:
             continue
         keep = _never_killed(snapshot, record, (), _own_root(snapshot, record))
-        _reap(ctx, snapshot, subtree(snapshot, record.pid), keep, time.sleep)
+        reap(ctx, snapshot, subtree(snapshot, record.pid), keep, time.sleep)
 
 
 def _await_agent(ctx: OpContext, record: Terminal, cfg: StartConfig) -> Optional[str]:
@@ -963,7 +1140,7 @@ def _fail_if_ended(client: HcClient, record: Terminal, cfg: StartConfig) -> None
 # --- the first turn ----------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@frozen
 class _Unready:
     """A wait that ended without readiness: the terminal to type the first
     turn into all the same, and why it was not seen ready."""
@@ -1037,7 +1214,7 @@ def _shows_ready(
 def first_turn(ctx: OpContext, client: HcClient, name: str, record: Terminal, cfg: StartConfig) -> Optional[str]:
     """Type the start config's nudge once the agent is ready; a warning when
     it was not delivered, or was typed without readiness."""
-    from .inputs import deliver  # the nudge path: a send hc got whole is delivered
+    from .inputs import Unknown, deliver  # the nudge path: a send hc got whole is delivered
 
     try:
         ready = _ready(ctx, client, record, cfg)
@@ -1050,9 +1227,10 @@ def first_turn(ctx: OpContext, client: HcClient, name: str, record: Terminal, cf
     if isinstance(ready, str):
         return _unconfirmed(ctx, name, record, f"the first turn was withheld: {ready}")
     target, unready = (ready.terminal, ready.why) if isinstance(ready, _Unready) else (ready, "")
-    result = deliver(ctx, client, name, target, cfg.nudge, retry_unavailable=True)
-    if result.outcome != "delivered":
-        return _unconfirmed(ctx, name, record, f"the first turn was not delivered: {result.detail or result.outcome}")
+    result = deliver(ctx, client, target, cfg.nudge, retry_unavailable=True)
+    if not isinstance(result, InputOutcome) or not result.delivered:
+        why = result.detail if isinstance(result, Unknown) else (result.detail or result.word)
+        return _unconfirmed(ctx, name, record, f"the first turn was not delivered: {why}")
     return f"the first turn was typed without readiness: {unready}" if unready else None
 
 
