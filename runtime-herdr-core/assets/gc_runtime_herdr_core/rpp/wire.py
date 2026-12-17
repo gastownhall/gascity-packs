@@ -14,11 +14,9 @@ with a message saying why, instead of reaching gc as an unexplained unknown.
 
 from __future__ import annotations
 
-import datetime
-import unicodedata
-from dataclasses import dataclass
 from typing import Dict, Final, Literal, Mapping, Optional, Tuple
 
+from .frozen import frozen
 from .jsonval import JsonObject, JsonShapeError, dumps, loads
 
 Capability = Literal[
@@ -27,16 +25,32 @@ Capability = Literal[
     "report-activity",
     "city-scoped",
     "conformance-faults",
+    "server-lifecycle",
+    "fs.host",
+    "carrier.ops",
+    "idle-boundary",
+    "input-outcome",
+    "proc.provision",
+    "proc.launch",
 ]
 """Tokens of gc's capability table this pack may declare (exec-session-provider.md
-"Protocol Handshake"). ``proc.exec``, ``input-fence``, ``proc.provision`` and
-``tty.attach`` are deliberately absent: the pack never declares them. Under
-``proc.exec`` gc would send its input as tmux commands over ``exec``."""
+"Protocol Handshake"). ``proc.exec``, ``input-fence`` and ``tty.attach`` are
+deliberately absent: the pack never declares them. Under ``proc.exec`` gc
+would send its input as tmux commands over ``exec``. ``proc.provision`` is
+declared only with ``proc.launch`` (gc launches through the pack's own
+``launch`` op) and ``carrier.ops``."""
 
 Locality = Literal["local"]
 
 IDENTITY_KEYS: Final = ("GC_SESSION_ID", "GC_RUNTIME_EPOCH", "GC_INSTANCE_TOKEN", "GT_PROCESS_NAMES")
 """The identity a box keeps for its life (observe.v1 rule 4)."""
+
+LAUNCH_KEYS: Final = ("GC_SESSION_ID", "GC_RUNTIME_EPOCH", "GC_INSTANCE_TOKEN", "GT_PROCESS_NAMES", "GC_CONTINUATION_EPOCH")
+"""What a new incarnation's metadata is seeded with from its start env: the
+identity (:data:`IDENTITY_KEYS`), and the continuation epoch gc writes with a launch's identity, so
+``get-meta`` answers a launch's ``GC_RUNTIME_EPOCH``,
+``GC_CONTINUATION_EPOCH`` and ``GC_INSTANCE_TOKEN`` from the moment the box
+exists (gc's queued first turn is bound to them)."""
 
 
 class WireError(ValueError):
@@ -46,7 +60,7 @@ class WireError(ValueError):
 # --- handshake ---------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@frozen
 class Handshake:
     """The ``protocol`` answer: static, reading no state (exec-session-provider.md)."""
 
@@ -63,7 +77,7 @@ class Handshake:
 # --- start config --------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@frozen
 class CopyFile:
     """A file or directory on gc's host to stage at ``rel_dst`` under the work dir."""
 
@@ -71,7 +85,7 @@ class CopyFile:
     rel_dst: str
 
 
-@dataclass(frozen=True)
+@frozen
 class StartConfig:
     """The ``start`` op's stdin (gc ``exec/json.go`` startConfig); every field is optional."""
 
@@ -133,7 +147,7 @@ KillMode = Literal["corpse", "zombie"]
 KillOutcome = Literal["killed", "gone", "renamed", "live", "changed"]
 
 
-@dataclass(frozen=True)
+@frozen
 class BoxObject:
     """A box's backend identity: the same for its life, new for each new box."""
 
@@ -153,7 +167,7 @@ def _identity(identity: Optional[Mapping[str, str]]) -> object:
     return None if identity is None else dict(identity)
 
 
-@dataclass(frozen=True)
+@frozen
 class ObserveAnswer:
     """One ``observe`` answer. ``absent`` and ``unknown`` carry only the state."""
 
@@ -188,10 +202,12 @@ class ObserveAnswer:
 
 def readable_name(name: str) -> bool:
     """A name gc can list: non-empty, untrimmed, no control character."""
+    import unicodedata
+
     return name != "" and name == name.strip() and not any(unicodedata.category(ch) == "Cc" for ch in name)
 
 
-@dataclass(frozen=True)
+@frozen
 class InventoryEntry:
     """One listed name. Without a state it is present with unknown attributes."""
 
@@ -235,7 +251,7 @@ class InventoryEntry:
         return doc
 
 
-@dataclass(frozen=True)
+@frozen
 class InventoryAnswer:
     """The ``inventory`` answer; a name listed twice would fail the whole answer in gc."""
 
@@ -251,7 +267,7 @@ class InventoryAnswer:
         return dumps({"complete": self.complete, "sessions": [entry.to_json() for entry in self.sessions]})
 
 
-@dataclass(frozen=True)
+@frozen
 class KillObjectRequest:
     """``kill-object`` stdin: kill exactly this object, re-checked by mode."""
 
@@ -295,11 +311,13 @@ def rfc3339_ms(epoch_ms: int) -> str:
     if epoch_ms < 0:
         raise ValueError("epoch milliseconds must not be negative")
     seconds, millis = divmod(epoch_ms, 1000)
+    import datetime
+
     stamp = datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc)
     return stamp.strftime("%Y-%m-%dT%H:%M:%S") + f".{millis:03d}Z"
 
 
-@dataclass(frozen=True)
+@frozen
 class WatchStartupEvent:
     """One ``watch-startup`` NDJSON line: the screen as it now reads."""
 
