@@ -31,8 +31,9 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, cast
 
+from .hcconfig import HcConfigError, config_path, load_hc_config
 from .schema import SchemaGuard
-from .terminal import KEPT_RESTART_S, FakeTerminal, key_bytes
+from .terminal import KEPT_RESTART_S, FakeTerminal, key_bytes, now_ms
 
 METHODS: Tuple[str, ...] = (
     "hello",
@@ -54,6 +55,26 @@ METHODS: Tuple[str, ...] = (
 
 FEATURES: Tuple[str, ...] = ("framed", "attach", "events", "status", "shell", "resize_notifications", "automatic_input")
 """hello's ``features`` at v0.1.19 (hc ``src/api.rs``)."""
+
+PACKAGE_MANAGER_MARKS: Tuple[Tuple[str, str], ...] = (("/Cellar/", "homebrew"), ("/nix/store/", "nix"), ("/mise/installs/", "mise"))
+"""hc ``client.rs`` ``manager_of``: a path mark and the manager it names."""
+
+SYSTEM_PACKAGE_MANAGER = "system package manager"
+
+
+def hc_installed_by(exe: str) -> Optional[str]:
+    """What hc v0.1.19 reports as ``installed_by`` for a core running ``exe``
+    (``client.rs`` ``installed_by_path``): the manager a path mark names,
+    else ``system package manager`` when the binary's folder is not one this
+    user may write and search (``platform/unix.rs`` ``can_replace``), else None."""
+    path = os.path.realpath(exe)
+    for mark, manager in PACKAGE_MANAGER_MARKS:
+        if mark in path:
+            return manager
+    if os.access(os.path.dirname(path), os.W_OK | os.X_OK):
+        return None
+    return SYSTEM_PACKAGE_MANAGER
+
 
 _NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
 _ID_SHAPED = re.compile(r"t[1-9][0-9bcdfghjkmnpqrstvwxyz]*")
@@ -136,15 +157,29 @@ class FakeHc:
         kept_restart_s: float = KEPT_RESTART_S,
         base_env: Optional[Mapping[str, str]] = None,
         next_version_file: Optional[str] = None,
+        core_id: Optional[str] = None,
+        installed_by: Optional[str] = None,
+        send_settle_s: float = 0.0,
+        send_gate: Optional[str] = None,
     ) -> None:
         """``next_version_file``: where ``hc server restart`` from another
         build leaves that build's version, which the core runs after a
-        planned restart (a real core is replaced by the new binary)."""
+        planned restart (a real core is replaced by the new binary).
+        ``core_id``: the core's permanent id (a new one when None).
+        ``installed_by``: what ``server.status`` reports as the binary's
+        origin (:func:`hc_installed_by` computes what hc would).
+        ``send_settle_s``: hc's send-settle rule, a terminal's sends in its
+        first seconds refused ``unavailable`` with nothing typed (0: off).
+        ``send_gate``: a file while which exists every send is refused so
+        (a test's on-demand refusal, released by removing it)."""
+        self._installed_by = installed_by
+        self._send_settle_s = send_settle_s
+        self._send_gate = send_gate
         self.socket_path = socket_path
         self._next_version_file = next_version_file
         self._version = version
         self._generation = generation
-        self._core = {"id": uuid.uuid4().hex, "name": core_name}
+        self._core = {"id": core_id or uuid.uuid4().hex, "name": core_name}
         self._started_window_s = started_window_s
         self._kill_grace_s = kill_grace_s
         self._kept_restart_s = kept_restart_s
@@ -157,6 +192,8 @@ class FakeHc:
             ).items()
             if key not in _STRIPPED_FROM_CORE_ENV
         }
+        # hc paths.rs: the core's config is $XDG_CONFIG_HOME/herdr-core/config.toml.
+        self._config_path = config_path(self._base_env)
         self._guard = SchemaGuard.vendored()
         self._lock = threading.RLock()
         self._terminals: Dict[str, FakeTerminal] = {}
@@ -168,6 +205,10 @@ class FakeHc:
         self._conns: Set[socket.socket] = set()
         self._accepted = 0
         self._started_at = time.monotonic()
+        # hc starts a holder on demand: for the first terminal.run, or to
+        # recover kept terminals after a core restart. Until then a core lists
+        # none. fake-hc's one holder is the core itself.
+        self._holder_up = False
         # The reported start lies a minute back, so a restart (which clears
         # it) moves the core's start time far past any clock jitter.
         self._uptime_bias_ms = 60_000
@@ -350,6 +391,12 @@ class FakeHc:
     def lose_holder(self, address: str) -> None:
         self._terminal(address).lose_holder()
 
+    def crash(self) -> None:
+        """The core process dies: it stops answering, connections drop, and
+        programs and records survive (hc's holders keep the programs, its
+        registry the records), for a core that :meth:`start` brings back."""
+        self._stop_listening()
+
     def restart_core(self, *, version: Optional[str] = None) -> None:
         """The core process restarts: connections drop, programs and records
         survive, and its start time changes."""
@@ -359,6 +406,7 @@ class FakeHc:
             self._started_at = time.monotonic()
             self._uptime_bias_ms = 0
             terminals = list(self._terminals.values())
+            self._holder_up = bool(terminals)
         for terminal in terminals:
             with terminal.lock:
                 terminal.screen = "inexact"
@@ -402,7 +450,10 @@ class FakeHc:
     def _handle_line(self, line: bytes) -> Tuple[Optional[bytes], Optional[Callable[[], None]]]:
         try:
             request = json.loads(line)
-        except ValueError:
+            # hc parses with serde_json, which refuses a lone surrogate escape
+            # Python's json accepts; strict UTF-8 re-encoding finds one.
+            json.dumps(request, ensure_ascii=False).encode("utf-8")
+        except (ValueError, UnicodeEncodeError):
             return self._reply(None, error=(-32700, "parse error", "invalid_params")), None
         if not isinstance(request, dict):
             return self._reply(None, error=(-32600, "invalid request", "invalid_params")), None
@@ -512,18 +563,21 @@ class FakeHc:
         with self._lock:
             terminals = list(self._terminals.values())
             version = self._version
+            holder_up = self._holder_up
         live = sum(1 for t in terminals if t.state == "live")
-        holder = {"pid": os.getpid(), "instance": self._core["id"][:8], "current": True, "terminals": live}
+        holder: Optional[Dict[str, Any]] = (
+            {"pid": os.getpid(), "instance": self._core["id"][:8], "current": True, "terminals": live} if holder_up else None
+        )
         return {
             "core": dict(self._core),
             "version": version,
             "pid": os.getpid(),
             "uptime_ms": int((time.monotonic() - self._started_at) * 1000) + self._uptime_bias_ms,
             "holder": holder,
-            "holders": [holder],
+            "holders": [] if holder is None else [holder],
             "live": live,
             "finished": len(terminals) - live,
-            "installed_by": None,
+            "installed_by": self._installed_by,
         }
 
     def _server_stop(self, params: Params) -> Dict[str, Any]:
@@ -550,7 +604,17 @@ class FakeHc:
             os.unlink(self._next_version_file)
         self.restart_core(version=version)
 
+    def _check_config(self) -> None:
+        """hc ``api/run.rs``: every run reads config.toml fresh and fails on a bad one."""
+        if self._config_path is None:
+            return
+        try:
+            load_hc_config(self._config_path)
+        except HcConfigError as err:
+            raise RpcFailure("config", str(err)) from None
+
     def _run(self, params: Params) -> Dict[str, Any]:
+        self._check_config()
         argv = list(params.get("argv") or [])
         if params.get("line"):
             argv = ["/bin/sh", "-c", str(params["line"])]
@@ -595,6 +659,7 @@ class FakeHc:
                 raise RpcFailure("spawn_failed", f"cannot start {argv[0]}: {err.strerror}") from None
             terminal.created_seq = self._next_id - 1
             self._terminals[address] = terminal
+            self._holder_up = True
         return terminal.record()
 
     def _lookup(self, params: Params) -> FakeTerminal:
@@ -637,6 +702,12 @@ class FakeHc:
         self._check_program(terminal)
         return terminal
 
+    def _check_settled(self, terminal: FakeTerminal) -> None:
+        if (self._send_settle_s > 0 and now_ms() - terminal.created_ms < self._send_settle_s * 1000) or (
+            self._send_gate is not None and os.path.exists(self._send_gate)
+        ):
+            raise RpcFailure("unavailable", f"{terminal.address} is still settling; nothing was typed")
+
     @staticmethod
     def _check_program(terminal: FakeTerminal) -> None:
         # hc input.rs / terminals.rs check_program: input needs a live record
@@ -653,6 +724,7 @@ class FakeHc:
 
     def _send(self, params: Params) -> Dict[str, Any]:
         terminal = self._live(params)
+        self._check_settled(terminal)
         text = str(params.get("text", ""))
         with terminal.input_lock:
             self._wait_quiet(terminal)
@@ -666,8 +738,10 @@ class FakeHc:
                     raise RpcFailure("status_mismatch", f"{terminal.address} is {word}; nothing was typed")
                 turn = terminal.turn
                 reported = terminal.reported
-                if not terminal.type_bytes(text.encode("utf-8") + b"\n"):
+                typed = text.encode("utf-8") + b"\n"
+                if not terminal.type_bytes(typed):
                     raise RpcFailure("finished", f"{terminal.address} has finished")
+                terminal.echo(typed)
                 terminal.inputs.append(text)
                 if reported and terminal.work_on_send:
                     terminal.set_status("working", kind=None, app=terminal.status["app"] if terminal.status else "", progress=None)
