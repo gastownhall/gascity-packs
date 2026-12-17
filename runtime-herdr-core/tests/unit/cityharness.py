@@ -9,13 +9,15 @@ as the executable would, and returns its exit code, stdout and stderr.
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional
+from typing import Dict, FrozenSet, List, Mapping, Optional, Set, Tuple
 
 from fakehc import FakeHc
 from fakehc.cli import write_launcher
@@ -24,8 +26,9 @@ from gc_runtime_herdr_core.hc.paths import HcPaths, ensure_dirs, resolve_paths
 from gc_runtime_herdr_core.herdrcore.context import Host, OpContext
 from gc_runtime_herdr_core.herdrcore.core import core_env
 from gc_runtime_herdr_core.herdrcore.ops_table import build_ops
-from gc_runtime_herdr_core.herdrcore.procs import LinuxProcs, Proc, ProcSource
+from gc_runtime_herdr_core.herdrcore.procs import LinuxProcs, Proc, ProcError, ProcSource, is_tmux
 from gc_runtime_herdr_core.rpp.cancel import CancelToken, Cancelled, Deadline
+from gc_runtime_herdr_core.rpp.frozen import replace
 from gc_runtime_herdr_core.rpp.ops import OpError, OpRequest
 from gc_runtime_herdr_core.rpp.perop import run_per_op
 from gc_runtime_herdr_core.rpp.redact import Redactor
@@ -37,17 +40,63 @@ MACHINE = machine_identity()
 start) resolves the city with it too."""
 
 
+def _ambient_tmux() -> FrozenSet[Tuple[int, str]]:
+    """The tmux server or client the test run itself runs under, if any (a
+    developer's pane), as (pid, start): not part of any scenario."""
+    try:
+        snapshot = LinuxProcs().snapshot()
+    except ProcError:
+        return frozenset()
+    found: Set[Tuple[int, str]] = set()
+    pid = os.getpid()
+    while pid in snapshot and pid > 1:
+        proc = snapshot[pid]
+        if is_tmux(proc):
+            found.add((proc.pid, proc.start))
+        pid = proc.ppid
+    return frozenset(found)
+
+
+AMBIENT_TMUX = _ambient_tmux()
+
+
 class CoreEnvProcs(ProcSource):
     """The live process table, except that the in-process core's pid (this
-    process) reads as having ``core_environ``."""
+    process) reads as having ``core_environ``, and, when set, ``core_argv``
+    and ``core_cgroup``, and a tmux the test run itself runs under reads as
+    an ordinary process: tmux is fenced with its whole subtree, which would
+    fence every process a test starts."""
 
     def __init__(self, inner: ProcSource) -> None:
         self.inner = inner
         self.core_environ: Optional[Dict[str, str]] = None
+        self.core_argv: Optional[Tuple[str, ...]] = None
+        self.core_cgroup: Optional[str] = None
         self.killed: List[int] = []
 
+    def _core(self, proc: Optional[Proc]) -> Optional[Proc]:
+        if proc is None or proc.pid != os.getpid() or self.core_argv is None:
+            return proc
+        return replace(proc, argv=self.core_argv)
+
     def snapshot(self) -> Dict[int, Proc]:
-        return self.inner.snapshot()
+        out = self.inner.snapshot()
+        for pid, start in AMBIENT_TMUX:
+            proc = out.get(pid)
+            if proc is not None and proc.start == start:
+                out[pid] = replace(proc, comm="test-runner", argv=("test-runner",))
+        core = self._core(out.get(os.getpid()))
+        if core is not None:
+            out[core.pid] = core
+        return out
+
+    def process(self, pid: int) -> Optional[Proc]:
+        return self._core(self.inner.process(pid))
+
+    def cgroup(self, pid: int) -> Optional[str]:
+        if pid == os.getpid() and self.core_cgroup is not None:
+            return self.core_cgroup
+        return self.inner.cgroup(pid)
 
     def environ(self, pid: int) -> Optional[Dict[str, str]]:
         if pid == os.getpid():
@@ -56,6 +105,9 @@ class CoreEnvProcs(ProcSource):
 
     def started_ms(self, proc: Proc) -> Optional[int]:
         return self.inner.started_ms(proc)
+
+    def boot(self) -> Optional[str]:
+        return self.inner.boot()
 
     def kill(self, pid: int, sig: int) -> None:
         self.killed.append(pid)
@@ -109,7 +161,8 @@ class City:
     def start_core(self, **kwargs: object) -> FakeHc:
         """Serve the city's socket with an in-process fake-hc the pack accepts as its own."""
         ensure_dirs(self.paths)
-        fake = FakeHc(self.paths.socket, **kwargs)  # type: ignore[arg-type]
+        core_id = write_core_json(self.paths)
+        fake = FakeHc(self.paths.socket, core_id=core_id, **kwargs)  # type: ignore[arg-type]
         fake.start()
         self.fake = fake
         self.procs.core_environ = core_env(self.context(), self.env["GC_HC_TEST_BIN"])
@@ -191,8 +244,26 @@ def make_city(tmp: Path, home: Path, *, city_path: str = "/cities/test", procs: 
     }
     paths = resolve_paths(env, machine=MACHINE, home=lambda: str(home))
     wrapped = CoreEnvProcs(procs or LinuxProcs())
-    host = Host(procs=wrapped, pack_dir=str(PACK_ROOT), python=sys.executable, machine=MACHINE, home=lambda: str(home))
+    host = Host(
+        procs=wrapped,
+        pack_dir=str(PACK_ROOT),
+        python=sys.executable,
+        machine=MACHINE,
+        home=lambda: str(home),
+    )
     return City(root=tmp, home=home, env=env, paths=paths, host=host, procs=wrapped)
+
+
+def write_core_json(paths: HcPaths) -> str:
+    """The city's permanent core id in its state directory, as hc keeps it
+    (``server.rs`` ``load_identity``); made when there is none."""
+    path = Path(paths.state_dir) / "core.json"
+    if path.exists():
+        return str(json.loads(path.read_text())["id"])
+    core_id = uuid.uuid4().hex
+    path.write_text(json.dumps({"id": core_id, "name": "fakehost"}))
+    path.chmod(0o600)
+    return core_id
 
 
 def in_thread(fn: "object") -> threading.Thread:

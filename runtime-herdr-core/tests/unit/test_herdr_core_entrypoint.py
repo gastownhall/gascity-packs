@@ -24,13 +24,15 @@ def invoke(
     *args: str,
     cwd: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
+    stdin: Optional[bytes] = None,
 ) -> "subprocess.CompletedProcess[bytes]":
     """Run the entry point under this interpreter with the shebang's flags."""
     return subprocess.run(
         [sys.executable, "-I", "-S", str(ENTRY), *args],
         cwd=str(cwd) if cwd else None,
         env=env if env is not None else {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-        stdin=subprocess.DEVNULL,
+        input=stdin,
+        stdin=None if stdin is not None else subprocess.DEVNULL,
         capture_output=True,
         timeout=30,
         check=False,
@@ -64,7 +66,20 @@ def test_entry_point_ships_executable() -> None:
 
 HANDSHAKE = {
     "version": 0,
-    "capabilities": ["observe.v1", "report-attachment", "report-activity", "city-scoped", "conformance-faults"],
+    "capabilities": [
+        "observe.v1",
+        "report-attachment",
+        "report-activity",
+        "city-scoped",
+        "conformance-faults",
+        "server-lifecycle",
+        "carrier.ops",
+        "idle-boundary",
+        "input-outcome",
+        "fs.host",
+        "proc.provision",
+        "proc.launch",
+    ],
     "locality": "local",
 }
 
@@ -76,11 +91,37 @@ def test_protocol_answers_the_v2_ready_handshake(tmp_path: Path) -> None:
     assert done.stderr == b""
 
 
-def test_the_handshake_never_declares_exec_or_provision(tmp_path: Path) -> None:
+def test_fs_host_is_declared_with_local_locality(tmp_path: Path) -> None:
+    # gc ignores fs.host without locality local. With it gc does the host work
+    # and scans the process table for this pack. Since gastownhall/gascity#9129
+    # that scan fences tmux subtrees unless a pack declares proc.exec without
+    # carrier.ops (gc's agentRunsInBoxTmux); the next two tests pin the
+    # stronger never-proc.exec and carrier.ops.
+    doc = json.loads(invoke("protocol", cwd=tmp_path).stdout)
+    assert "fs.host" in doc["capabilities"]
+    assert doc["locality"] == "local"
+
+
+def test_the_handshake_never_declares_exec_and_un_welds_only_through_launch(tmp_path: Path) -> None:
     # Under proc.exec gc would pipe tmux commands to `exec`; this runtime
-    # declares only what it implements.
+    # declares only what it implements. proc.provision un-welds start only
+    # with a way to launch: proc.launch, and carrier.ops so gc answers
+    # dialogs and types through the pack's own ops, never tmux over exec.
     caps = set(json.loads(invoke("protocol", cwd=tmp_path).stdout)["capabilities"])
-    assert not caps & {"proc.exec", "proc.provision", "input-fence", "tty.attach", "proc.stream"}
+    assert not caps & {"proc.exec", "input-fence", "tty.attach", "proc.stream"}
+    assert "proc.provision" in caps
+    assert {"proc.launch", "carrier.ops"} <= caps
+
+
+def test_carrier_ops_never_routes_tmux_text(tmp_path: Path) -> None:
+    # carrier.ops selects the pack's own driving ops, so gc never pipes tmux
+    # commands to `exec`; and `exec` is unknown (exit 2) without reading
+    # stdin, so even a gc that had not read the handshake runs nothing.
+    caps = set(json.loads(invoke("protocol", cwd=tmp_path).stdout)["capabilities"])
+    assert {"carrier.ops", "idle-boundary", "input-outcome"} <= caps
+    assert "proc.exec" not in caps
+    done = invoke("exec", "mc-a", cwd=tmp_path, stdin=b"tmux send-keys -t main 'echo pwned' Enter\n")
+    assert done.returncode == 2 and done.stdout == b""
 
 
 def test_protocol_reads_no_state_and_ignores_the_callers_python_environment(tmp_path: Path) -> None:
@@ -109,7 +150,7 @@ def test_x_version_reports_the_pack(tmp_path: Path) -> None:
     assert doc["python"] == ".".join(str(n) for n in sys.version_info[:3])
 
 
-@pytest.mark.parametrize("op", ["exec", "provision", "check-image", "frobnicate"])
+@pytest.mark.parametrize("op", ["exec", "check-image", "frobnicate"])
 def test_never_declared_ops_exit_2_unread_and_spawn_nothing(tmp_path: Path, op: str) -> None:
     # The default-tmux-server hazard: gc's tmux carrier drives input by piping
     # tmux commands to `exec` (exec-session-provider.md "Operations"); a pack
