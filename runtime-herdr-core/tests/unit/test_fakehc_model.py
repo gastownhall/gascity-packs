@@ -13,7 +13,7 @@ from typing import Callable, Dict, List, Tuple
 
 import pytest
 
-from fakehc import FakeHc
+from fakehc import FakeHc, hc_installed_by
 from fakehc.rawclient import raw_call
 
 
@@ -221,6 +221,18 @@ def test_send_refuses_a_blocked_program_and_reports_started(fake_hc: FakeHc, sho
     assert fake_hc.input_log(address) == ["a", "c", "d"]
 
 
+def test_sent_text_shows_on_the_screen_once_as_a_terminal_echoes_it(fake_hc: FakeHc, short_tmp: Path) -> None:
+    # hc types into a PTY whose line discipline echoes the text, so it shows
+    # on the screen even for a program that never reads its input.
+    address = str(run(fake_hc, short_tmp, "exec sleep 30")["address"])
+    raw_call(fake_hc.socket_path, "terminal.send", {"terminal": address, "text": "typed-once"})
+    screen = str(raw_call(fake_hc.socket_path, "terminal.read", {"terminal": address})["result"]["text"])
+    assert screen.count("typed-once") == 1
+    refused = raw_call(fake_hc.socket_path, "terminal.send", {"terminal": address, "text": "never", "if": "working"})
+    assert refused["error"]["data"]["kind"] == "status_mismatch"
+    assert "never" not in str(raw_call(fake_hc.socket_path, "terminal.read", {"terminal": address})["result"]["text"])
+
+
 def test_status_changes_advance_the_turn_when_leaving_working(fake_hc: FakeHc, short_tmp: Path) -> None:
     address = str(run(fake_hc, short_tmp, "exec cat")["address"])
     fake_hc.set_status(address, "working", app="claude")
@@ -273,3 +285,100 @@ def test_close_reaps_every_program(short_tmp: Path) -> None:
     assert not alive(pid)
     with pytest.raises(ProcessLookupError):
         os.killpg(pid, signal.SIGKILL)
+
+
+def test_a_lone_surrogate_escape_is_a_parse_error_that_answers_no_request(fake_hc: FakeHc, short_tmp: Path) -> None:
+    # hc server.rs handle: serde_json refuses a lone surrogate escape, so the
+    # line never parses and the reply carries no request id.
+    address = str(run(fake_hc, short_tmp, "cat")["address"])
+    reply = raw_call(fake_hc.socket_path, "terminal.send", {"terminal": address, "text": "caf\udce9"})
+    assert reply["id"] is None
+    assert reply["error"]["code"] == -32700
+    assert fake_hc.input_log(address) == []
+
+
+def test_fake_hc_reports_installed_by_as_hc_does(short_tmp: Path) -> None:
+    """hc v0.1.19 ``client.rs`` ``installed_by_path``: a path mark names its
+    manager; otherwise a binary in a folder this user cannot write is from a
+    ``system package manager``, and one in a folder it can write is from none."""
+    for mark, manager in (("opt/homebrew/Cellar", "homebrew"), ("nix/store", "nix"), ("mise/installs", "mise")):
+        binary = short_tmp / mark / "herdr-core" / "herdr-core"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"")
+        assert hc_installed_by(str(binary)) == manager
+    writable = short_tmp / "bin" / "herdr-core"
+    writable.parent.mkdir()
+    writable.write_bytes(b"")
+    assert hc_installed_by(str(writable)) is None
+    pinned = short_tmp / "pinned" / "0.1.19" / "herdr-core"
+    pinned.parent.mkdir(parents=True)
+    pinned.write_bytes(b"")
+    pinned.chmod(0o555)
+    pinned.parent.chmod(0o555)
+    try:
+        if os.getuid() != 0:  # root may write any folder
+            assert hc_installed_by(str(pinned)) == "system package manager"
+        fake = FakeHc(str(short_tmp / "hc.sock"), installed_by="homebrew")
+        fake.start()
+        try:
+            assert raw_call(fake.socket_path, "server.status", {})["result"]["installed_by"] == "homebrew"
+        finally:
+            fake.close()
+        assert fake.schema_violations == []
+    finally:
+        pinned.parent.chmod(0o755)
+
+
+def test_holders_start_on_demand_with_the_first_program(fake_hc: FakeHc, short_tmp: Path) -> None:
+    # hc v0.1.19 starts a holder only for terminal.run (or kept-terminal
+    # recovery): a fresh core lists none.
+    fresh = raw_call(fake_hc.socket_path, "server.status", {})["result"]
+    assert fresh["holders"] == [] and fresh["holder"] is None
+    run(fake_hc, short_tmp, "exec cat")
+    after = raw_call(fake_hc.socket_path, "server.status", {})["result"]
+    assert [h["pid"] for h in after["holders"]] == [after["pid"]]
+    assert after["holder"] == after["holders"][0]
+
+
+def test_a_core_restart_keeps_a_holder_only_while_programs_remain(fake_hc: FakeHc, short_tmp: Path) -> None:
+    fake_hc.restart_core()
+    assert raw_call(fake_hc.socket_path, "server.status", {})["result"]["holders"] == []
+    run(fake_hc, short_tmp, "exec cat")
+    fake_hc.restart_core()
+    assert raw_call(fake_hc.socket_path, "server.status", {})["result"]["holders"] != []
+
+
+def test_send_settle_refuses_a_young_terminals_send(short_tmp: Path) -> None:
+    # hc refuses terminal.send "unavailable" in a terminal's first seconds,
+    # typing nothing; keys are not held back.
+    fake = FakeHc(str(short_tmp / "hc.sock"), send_settle_s=0.6)
+    fake.start()
+    try:
+        address = str(run(fake, short_tmp, "exec cat")["address"])
+        reply = raw_call(fake.socket_path, "terminal.send", {"terminal": address, "text": "early"})
+        assert reply["error"]["data"]["kind"] == "unavailable"
+        assert fake.input_log(address) == []
+        time.sleep(0.7)
+        assert "result" in raw_call(fake.socket_path, "terminal.send", {"terminal": address, "text": "late"})
+        assert fake.input_log(address) == ["late"]
+    finally:
+        fake.close()
+    assert fake.schema_violations == []
+
+
+def test_a_send_gate_refuses_every_send_while_its_file_exists(short_tmp: Path) -> None:
+    gate = short_tmp / "send-gate"
+    gate.write_text("")
+    fake = FakeHc(str(short_tmp / "hc.sock"), send_gate=str(gate))
+    fake.start()
+    try:
+        address = str(run(fake, short_tmp, "exec cat")["address"])
+        reply = raw_call(fake.socket_path, "terminal.send", {"terminal": address, "text": "held"})
+        assert reply["error"]["data"]["kind"] == "unavailable"
+        assert fake.input_log(address) == []
+        gate.unlink()
+        assert "result" in raw_call(fake.socket_path, "terminal.send", {"terminal": address, "text": "taken"})
+        assert fake.input_log(address) == ["taken"]
+    finally:
+        fake.close()
+    assert fake.schema_violations == []
