@@ -1,5 +1,11 @@
 """Staging a start config's files into the session's work directory, exactly
-as the config carries them (gc stages nothing itself for this runtime).
+as the config carries them. The runtime declares ``fs.host``, so gc stages
+the work directory on the host itself and leaves these fields out of the
+config: then nothing is staged here. A gc older than ``fs.host``
+(gastownhall/gascity#9023), or one whose cached handshake predates the
+declaration, still sends them, and so does a current gc when it cannot read
+whether a live box holds the name (``observe`` fails or answers unknown);
+then they are staged here.
 
 Order and layout follow gc's own staging (gascity ``internal/runtime/staging.go``
 and ``internal/overlay``): every ``pack_overlay_dirs`` entry, then
@@ -27,9 +33,10 @@ This build does not merge: a file of either kind that existed before the
 staging pass is left as it is, with a warning, so a rig's own settings are
 never overwritten (a later layer of the same pass still wins, as in gc).
 
-Not done here (gaps until gc stages on the host for packs): the merge
-itself, a custom provider's family fallback, and the extra provider slots of
-``install_agent_hooks``; only ``per-provider/<GC_PROVIDER>/`` is staged.
+Not done here (gc does them when it stages on the host under ``fs.host``):
+the merge itself, a custom provider's family fallback, and the extra
+provider slots of ``install_agent_hooks``; only
+``per-provider/<GC_PROVIDER>/`` is staged.
 """
 
 from __future__ import annotations

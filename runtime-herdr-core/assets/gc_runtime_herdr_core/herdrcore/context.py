@@ -10,8 +10,9 @@ table. The test-only overrides (``GC_HC_TEST_*``) are honoured only under
 
 The pack's state for a city lives in ``R/pack/<city id>/``: ``meta/`` (one
 file per incarnation), ``locks/``, ``shim/bin/`` (the in-agent ``hc``),
-``activity.json``, ``userscope.json`` and ``kick.json``, all private to the
-user.
+``activity.json``, ``userscope.json``, ``kick.json``, ``parked.json``,
+``core-identity.json``, ``core-start.json`` and ``core-lineage.json``, all
+private to the user.
 """
 
 from __future__ import annotations
@@ -19,20 +20,29 @@ from __future__ import annotations
 import hashlib
 import os
 import time
-from dataclasses import dataclass, field, replace
 from typing import Callable, Final, Mapping, Optional
 
-from ..hc.client import CallTimeouts, CoreEndpoint, HcClient
+from ..hc.client import BackendFault, CallTimeouts, CoreEndpoint, HcClient
 from ..hc.paths import HcPaths, resolve_paths
 from ..rpp.cancel import CancelToken, Deadline
 from ..rpp.flock import FileLock
+from ..rpp.frozen import field, frozen, replace
 from ..rpp.ops import OpRequest
-from ..rpp.statedir import OP_CITY_ENV, ensure_private_dir, user_home
+from ..rpp.statedir import DOCTOR_CITY_ENV, OP_CITY_ENV, ensure_private_dir, user_home
 from .config import pin_policy, resolve_hc_binary, test_mode
 from .procs import ProcSource, default_source
 
 FAULT_ENV: Final = "GC_RPP_FAULT"
-"""``conformance-faults``: ``unavailable`` fails every backend call at its call site."""
+"""``conformance-faults``: the backend fault to inject at every hc call
+(:data:`~..hc.client.BackendFault`); any other value injects none."""
+
+FAULTS: Final[Mapping[str, BackendFault]] = {
+    "unavailable": "unavailable",
+    "blocked": "blocked",
+    "lose_reply": "lose_reply",
+    "hold_send": "hold_send",
+    "dead": "dead",
+}
 
 READ_LOCK_WAIT_S: Final = 1.0
 """Reads wait at most this long for a name's lock, then answer unknown."""
@@ -42,13 +52,23 @@ PACK_SUBDIR: Final = "pack"
 SHIM_SUBDIR: Final = os.path.join("shim", "bin")
 
 
+def no_city_message(var: str) -> str:
+    """Why a call whose ``var`` is unset or empty is refused: it names no
+    city, and the pack starts and reads no core without one."""
+    if var == DOCTOR_CITY_ENV:
+        how = "gc runs pack commands with it: run `gc herdr-core <command>` for a city"
+    else:
+        how = "gc sets it on every op of a city; give `gc runtime check` and `gc runtime conformance` a scratch one"
+    return f"{var} is unset or empty: the call names no city, and no core is started or read without one ({how})"
+
+
 def _pack_dir() -> str:
     # assets/gc_runtime_herdr_core/herdrcore/context.py -> the pack directory
     here = os.path.dirname(os.path.realpath(__file__))
     return os.path.dirname(os.path.dirname(os.path.dirname(here)))
 
 
-@dataclass(frozen=True)
+@frozen
 class Host:
     """The host an op runs on. :func:`live_host` is the real one."""
 
@@ -74,10 +94,21 @@ class OpContext:
         self.host = host
         self.env: Mapping[str, str] = request.env
         self.test = test_mode(self.env)
+        self.city_var = city_var
         self.paths: HcPaths = resolve_paths(self.env, machine=host.machine, home=host.home, city_var=city_var)
         self.pack_state = os.path.join(self.paths.state_root, PACK_SUBDIR, self.paths.city_id)
-        self.fault = self.env.get(FAULT_ENV, "") == "unavailable"
+        self.fault: Optional[BackendFault] = FAULTS.get(self.env.get(FAULT_ENV, ""))
         self._endpoint = CoreEndpoint(self.paths.socket, policy=pin_policy())
+
+    @property
+    def no_city(self) -> str:
+        """The refusal of a call that names no city (:func:`no_city_message`)."""
+        return no_city_message(self.city_var)
+
+    @property
+    def backend_unavailable(self) -> bool:
+        """Whether ``GC_RPP_FAULT=unavailable`` stands in for a core that is down."""
+        return self.fault == "unavailable"
 
     # --- private state ---------------------------------------------------------
 
@@ -116,7 +147,7 @@ class OpContext:
             deadline=self.request.deadline,
             cancel=self.request.cancel,
             timeouts=timeouts,
-            inject_unavailable=self.fault,
+            fault=self.fault,
         )
 
     def rollback_client(self, seconds: float) -> HcClient:

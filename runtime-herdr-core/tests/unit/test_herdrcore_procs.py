@@ -35,6 +35,7 @@ from gc_runtime_herdr_core.herdrcore.procs import (
     matches,
     parse_environ,
     scan_environ,
+    scan_environ_any,
     subtree,
 )
 
@@ -82,6 +83,18 @@ def test_linux_snapshot_reads_stat_cmdline_and_environ(tmp_path: Path) -> None:
     assert snap[11].argv == ("node", "/opt/claude/cli.js") and snap[11].comm == "node-MainThread"
     assert LinuxProcs(str(tmp_path)).environ(11) == {"A": "1", "B": "x=y"}
     assert LinuxProcs(str(tmp_path)).environ(99) is None
+
+
+def test_a_cmdline_over_one_read_is_read_whole(tmp_path: Path) -> None:
+    # /proc files are read in 64 KiB chunks until end of file: an argv past
+    # the first chunk (a long prompt on the command line) keeps every word.
+    argv = ["node", "x" * (70 << 10), "--flag", "y" * (130 << 10), "last"]
+    add_proc(tmp_path, 13, ppid=1, argv=argv, env={"BIG": "z" * (100 << 10)})
+    procs = LinuxProcs(str(tmp_path))
+    assert procs.snapshot()[13].argv == tuple(argv)
+    found = procs.process(13)
+    assert found is not None and found.argv == tuple(argv)
+    assert procs.environ(13) == {"BIG": "z" * (100 << 10)}
 
 
 def test_comm_with_spaces_and_parens_parses(tmp_path: Path) -> None:
@@ -270,7 +283,7 @@ def test_a_tmux_server_above_the_killed_program_fences_none_of_its_tree() -> Non
         7: proc(7, ("tmux", "new", "-d"), comm="tmux: client", ppid=5),
         8: proc(8, ("sleep", "600"), ppid=7),
     }
-    assert fenced_pids(snap, own=5) == {2, 3, 4, 7, 8}
+    assert fenced_pids(snap, own={5}) == {2, 3, 4, 7, 8}
     assert fenced_pids(snap) == {2, 3, 4, 5, 6, 7, 8}
 
 
@@ -309,6 +322,17 @@ def test_scan_environ_finds_the_incarnations_processes(tmp_path: Path) -> None:
     source = LinuxProcs(str(tmp_path))
     found = scan_environ(source, source.snapshot(), "GC_INSTANCE_TOKEN", "tok-1")
     assert [p.pid for p in found] == [31]
+
+
+def test_an_empty_value_matches_no_process(tmp_path: Path) -> None:
+    # A process without the key reads as "": an empty value must never find it.
+    add_proc(tmp_path, 31, ppid=1, argv=["carrier"], env={"GC_INSTANCE_TOKEN": "tok-1"})
+    add_proc(tmp_path, 33, ppid=1, argv=["none"])
+    source = LinuxProcs(str(tmp_path))
+    snapshot = source.snapshot()
+    assert scan_environ_any(source, snapshot, "GC_INSTANCE_TOKEN", frozenset({""})) == []
+    assert scan_environ(source, snapshot, "GC_INSTANCE_TOKEN", "") == []
+    assert [p.pid for p in scan_environ_any(source, snapshot, "GC_INSTANCE_TOKEN", frozenset({"", "tok-1"}))] == [31]
 
 
 # --- the attach scan ---------------------------------------------------------------------
@@ -548,15 +572,15 @@ def test_linux_procs_read_exe_cgroup_and_socket_holders(tmp_path: Path) -> None:
 
 
 def test_a_process_start_reads_as_wall_clock_ms(tmp_path: Path) -> None:
-    """Linux: ``btime`` plus the start time's ticks; ps: ``lstart``, local
-    time. A start that cannot be told is None."""
+    """Linux: ``btime`` plus the start time's ticks; ps: ``lstart``, which
+    the pack has ps print in UTC. A start that cannot be told is None."""
     tick = os.sysconf("SC_CLK_TCK")
     add_proc(tmp_path, 71, ppid=1, argv=["cat"], start=5 * tick)
     source = LinuxProcs(str(tmp_path))
     assert source.started_ms(source.snapshot()[71]) is None, "no btime"
     (tmp_path / "stat").write_text("cpu  1 2 3\nbtime 1700000000\n")
     assert source.started_ms(source.snapshot()[71]) == 1_700_000_005_000
-    lstart = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(1_700_000_000))
+    lstart = time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(1_700_000_000))
     assert PsProcs().started_ms(Proc(72, 1, 0, " ".join(lstart.split()), "cat", ("cat",))) == 1_700_000_000_000
     assert PsProcs().started_ms(Proc(73, 1, 0, "", "cat", ("cat",))) is None
     assert ProcSource().started_ms(Proc(74, 1, 0, "1", "cat", ("cat",))) is None
