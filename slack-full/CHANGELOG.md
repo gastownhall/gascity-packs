@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`--conversation-id` on `publish` and `upload`, and ambiguous publish
+  targets are refused.** The session's conversation is now found through
+  `GET /extmsg/publish-targets` (1:1 bindings plus the rooms the session
+  participates in) instead of `/extmsg/bindings`, so room members keep
+  publishing and uploading on a gc that lists targets exactly. Exactly one
+  target is used. With several, `publish`, `upload` and `reply-current`
+  (after its explicit id and latest inbound) refuse, list the conversations
+  and ask for `--conversation-id`, which `publish` and `upload` now accept
+  with `reply-current`'s spelling and help text. The id must be one of the
+  session's targets or it is refused with the allowed ones listed. A gc
+  that answers 404 for publish-targets keeps the previous `/extmsg/bindings`
+  lookup unchanged (an explicit id is then checked against the session's
+  active bindings); only a 404 falls back, never a 5xx or a network error.
+  Temporary: drop the fallback once the city gc serves publish-targets.
+
 ### Fixed
 
 - **A HOME-less rebuild no longer uses a shared, guessable build cache.**

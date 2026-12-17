@@ -39,6 +39,12 @@ gc slack upload --file /tmp/raw.csv --filename results.csv --title "Run 42 metri
 - `--file PATH` — local file to upload (required).
 - `--session SID` — session id whose binding to upload into. Defaults
   to `$GC_SESSION_ID`.
+- `--conversation-id ID` — Slack channel/DM id to upload into. Needed
+  when the session has more than one publish target (its 1:1 bindings
+  plus the rooms it participates in): without it the command refuses
+  and lists them. The id must be one of the session's targets, otherwise
+  it is refused with the allowed ones listed (gc's own send check stays
+  the authority). With exactly one target it is optional.
 - `--filename NAME` — override displayed filename (defaults to
   `basename(--file)`).
 - `--title TITLE` — display title in Slack (defaults to filename).

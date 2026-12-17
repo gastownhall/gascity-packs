@@ -900,11 +900,113 @@ def upload_via_adapter(
         raise AdapterError(str(exc)) from exc
 
 
-def look_up_binding(session_id: str) -> dict[str, Any] | None:
-    """Resolve a session's most recent active extmsg binding."""
+def _look_up_binding_legacy(session_id: str) -> dict[str, Any] | None:
+    """Resolve a session's most recent active extmsg binding.
+
+    TEMPORARY (gp-i5hmqd): the pre-publish-targets lookup, kept exactly as it
+    was for a gc that answers 404 on /extmsg/publish-targets. Remove this
+    function, _active_bindings_legacy and the 404 branch in look_up_binding
+    after the city gc swap that takes gascity#6840.
+    """
     res = gc_get(f"/extmsg/bindings?session_id={session_id}")
     items = res.get("items", [])
     for entry in reversed(items):
         if entry.get("Status") == "active":
             return entry.get("Conversation") or {}
     return None
+
+
+def _active_bindings_legacy(session_id: str) -> list[dict[str, Any]]:
+    """Every active binding's conversation, most recent first.
+
+    TEMPORARY (gp-i5hmqd): the same /extmsg/bindings request as
+    _look_up_binding_legacy, for validating an explicit --conversation-id on a
+    gc without publish-targets. Remove with it.
+    """
+    res = gc_get(f"/extmsg/bindings?session_id={session_id}")
+    items = res.get("items", [])
+    return [entry.get("Conversation") or {}
+            for entry in reversed(items) if entry.get("Status") == "active"]
+
+
+def _describe_conversation(conv: dict[str, Any], route: Any = None) -> str:
+    detail = f"kind={conv.get('kind') or '?'}"
+    if route is not None:
+        detail += f", route={route or '?'}"
+    return f"  - {conv.get('conversation_id') or '?'} ({detail})"
+
+
+def _ambiguous_publish_targets_message(
+    session_id: str, items: list[dict[str, Any]]
+) -> str:
+    lines = [_describe_conversation(item.get("Conversation") or {}, item.get("Route"))
+             for item in items]
+    return (
+        f"session {session_id!r} has {len(items)} publish targets; "
+        "refusing to pick one:\n" + "\n".join(lines) + "\n"
+        "re-run this command with --conversation-id <id>, naming one of them")
+
+
+def _select_explicit_conversation(
+    session_id: str, wanted: str, allowed: list[tuple[dict[str, Any], Any]]
+) -> dict[str, Any]:
+    """The allowed conversation named ``wanted``, else refuse and list them.
+
+    ``allowed`` is (conversation, route) pairs; a route of None is unknown
+    (legacy bindings). Fail-closed UX only: gc's own send check stays the
+    authority on whether the session may publish there.
+    """
+    for conv, _route in allowed:
+        if conv.get("conversation_id") == wanted:
+            return conv
+    listing = "\n".join(_describe_conversation(conv, route)
+                        for conv, route in allowed) or "  (none)"
+    raise SystemExit(
+        f"--conversation-id {wanted!r} is not a publish target of session "
+        f"{session_id!r}; allowed:\n{listing}")
+
+
+def look_up_binding(
+    session_id: str, conversation_id: str = ""
+) -> dict[str, Any] | None:
+    """Resolve the one conversation a session publishes into.
+
+    Reads GET /extmsg/publish-targets (1:1 bindings plus rooms the session
+    participates in). Exactly one target is used. No target returns None, as
+    an absent binding always has. More than one is refused (SystemExit, listing
+    the conversations) rather than guessed at.
+
+    An explicit ``conversation_id`` (--conversation-id) is the way through that
+    refusal: it must name one of the session's publish targets, and is refused
+    with the allowed ones listed when it does not. It is never used on trust.
+
+    A gc that does not serve publish-targets answers HTTP 404; only then does
+    this fall back to the legacy /extmsg/bindings lookup (for an explicit id,
+    its active bindings), unchanged.
+    """
+    wanted = (conversation_id or "").strip()
+    query = urllib.parse.urlencode({"session_id": session_id})
+    try:
+        res = gc_get(f"/extmsg/publish-targets?{query}")
+    except GCAPIError as exc:
+        # Only an HTTP 404 means the old gc lacks the endpoint; 5xx, network
+        # errors and every other failure still raise.
+        cause = exc.__cause__
+        if not isinstance(cause, urllib.error.HTTPError) or cause.code != 404:
+            raise
+        if wanted:
+            return _select_explicit_conversation(
+                session_id, wanted,
+                [(conv, None) for conv in _active_bindings_legacy(session_id)])
+        return _look_up_binding_legacy(session_id)
+
+    # PublishTarget has Conversation but no Status. The server lists one
+    # target per conversation, so more than one item is a real ambiguity.
+    items = res.get("items") or []
+    if wanted:
+        return _select_explicit_conversation(
+            session_id, wanted,
+            [(item.get("Conversation") or {}, item.get("Route")) for item in items])
+    if len(items) > 1:
+        raise SystemExit(_ambiguous_publish_targets_message(session_id, items))
+    return (items[0].get("Conversation") or {}) if items else None

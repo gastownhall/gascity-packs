@@ -47,13 +47,22 @@ def _load_body(args: argparse.Namespace) -> str:
     return body
 
 
-def _resolve_conversation(session_id: str) -> dict[str, str]:
+def _resolve_conversation(
+    session_id: str, conversation_id: str = ""
+) -> dict[str, str]:
     """Return the conversation envelope for the session's active binding.
+
+    An explicit ``conversation_id`` must name one of the session's publish
+    targets (look_up_binding refuses it, listing them, otherwise).
 
     Raises SystemExit if the session has no active binding — fail fast
     rather than silently fall back to "send into the void".
     """
-    binding = common.look_up_binding(session_id)
+    if (conversation_id or "").strip():
+        binding = common.look_up_binding(
+            session_id, conversation_id=conversation_id)
+    else:
+        binding = common.look_up_binding(session_id)
     if not binding:
         raise SystemExit(
             f"session {session_id!r} has no active extmsg binding; "
@@ -75,6 +84,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--session", default="",
                         help="Session id whose binding to publish into. "
                              "Defaults to the current session ($GC_SESSION_ID).")
+    parser.add_argument("--conversation-id", default="",
+                        help="Override Slack channel/DM id")
     parser.add_argument("--reply-to", default="",
                         help="Slack message ts to reply to (threaded reply)")
     parser.add_argument("--idempotency-key", default="",
@@ -107,7 +118,7 @@ def main(argv: list[str]) -> int:
         except common.GCAPIError as exc:
             raise SystemExit(str(exc)) from exc
 
-    conv = _resolve_conversation(session_id)
+    conv = _resolve_conversation(session_id, args.conversation_id)
     if not conv.get("conversation_id"):
         raise SystemExit(
             f"session {session_id!r} binding has no conversation_id "
