@@ -231,6 +231,55 @@ def test_watch_startup_streams_the_screen_on_change(city: City) -> None:
     assert len(lines) == len(set(lines)), "a line per change, never a repeat"
 
 
+def test_watch_startup_ends_itself_before_gcs_deadline(city: City) -> None:
+    """Unless gc kills it first, watch-startup exits 0 one second before its
+    deadline (within one 250 ms poll), having streamed a static screen once."""
+    assert city.start("mc-a", json.dumps({"command": "exec cat"})).code == 0
+    began = time.monotonic()
+    done = city.run("watch-startup", "mc-a", deadline_ms=2500)
+    elapsed = time.monotonic() - began
+    assert done.code == 0 and done.stderr == ""
+    lines = done.text.splitlines()
+    assert len(lines) == 1 and set(json.loads(lines[0])) == {"content"}
+    assert 1.2 <= elapsed <= 1.9, elapsed
+
+
+def test_watch_startup_starts_nothing_and_writes_nothing(city: City, monkeypatch: pytest.MonkeyPatch) -> None:
+    """gc ends every watch-startup with SIGKILL alone, so it must leave nothing
+    behind: it starts no process and writes no file (only unlinking a killed
+    start's stale spawn files, every op's housekeeping, is allowed)."""
+    import subprocess
+
+    from gc_runtime_herdr_core.herdrcore import activity, config, coreid, core, lifecycle, metastore, shim
+
+    assert city.start("mc-a", json.dumps({"command": "exec cat"})).code == 0
+    calls: List[str] = []
+
+    def spy(label: str) -> object:
+        def record(*_args: object, **_kwargs: object) -> None:
+            calls.append(label)
+            raise AssertionError(f"watch-startup called {label}")
+
+        return record
+
+    monkeypatch.setattr(subprocess, "Popen", spy("subprocess.Popen"))
+    for attr in ("fork", "posix_spawn", "posix_spawnp", "rename", "replace"):
+        if hasattr(os, attr):
+            monkeypatch.setattr(os, attr, spy(f"os.{attr}"))
+    for module in (activity, config, coreid, core, lifecycle, metastore, shim):
+        monkeypatch.setattr(module, "write_private_file", spy(f"{module.__name__}.write_private_file"))
+    done = city.run("watch-startup", "mc-a", deadline_ms=1600)
+    monkeypatch.undo()
+    assert calls == []
+    assert done.code == 0 and done.stderr == "" and done.text.count("\n") == 1
+
+
+def test_watch_startup_has_the_start_deadline_class(city: City) -> None:
+    from gc_runtime_herdr_core.herdrcore.ops_table import build_ops
+
+    assert build_ops(city.host)["watch-startup"].deadline == "start"
+
+
 def test_copy_to_stays_in_the_work_dir(city: City) -> None:
     work = city.root / "w"
     work.mkdir()
@@ -337,3 +386,60 @@ def test_session_live_is_never_run_and_start_says_so(city: City) -> None:
     assert done.code == 0, done.stderr
     assert not marker.exists() and not (city.root / "live.txt.2").exists()
     assert done.stderr.count("session_live") == 1 and "no tmux server" in done.stderr
+
+
+# --- fs.host: exactly what the start config carries -----------------------------------------------
+#
+# The pack declares fs.host, so gc stages the work dir and runs pre_start and
+# session_setup on the host itself, and leaves those fields out of the start
+# config. A gc older than fs.host (gastownhall/gascity#9023), or one whose
+# cached handshake predates the declaration, sends every field and the pack
+# does the host work, as does a current gc that cannot read whether a live
+# box holds the name. The pack does exactly what the config carries, so
+# either way each piece of host work is done once.
+
+HOST_WORK = ("pack_overlay_dirs", "overlay_dir", "copy_files", "pre_start", "session_setup", "session_setup_script")
+
+
+def host_work(city: City, field: str, work: Path) -> "tuple[object, Path]":
+    """A value of ``field`` and the file in ``work`` that shows it was done."""
+    source = city.root / f"src-{field}"
+    source.mkdir()
+    marker = work / f"done-{field}"
+    if field in ("pack_overlay_dirs", "overlay_dir"):
+        (source / marker.name).write_text(field)
+        return ([str(source)] if field == "pack_overlay_dirs" else str(source)), marker
+    if field == "copy_files":
+        (source / "file").write_text(field)
+        return [{"src": str(source / "file"), "rel_dst": marker.name}], marker
+    if field == "session_setup_script":
+        script = source / "setup.sh"
+        script.write_text(f"#!/bin/sh\ntouch {marker}\n")
+        script.chmod(0o755)
+        return str(script), marker
+    return [f"touch {marker}"], marker
+
+
+@pytest.mark.parametrize("field", HOST_WORK)
+def test_host_work_the_config_carries_is_done(city: City, field: str) -> None:
+    work = city.root / "work"
+    work.mkdir()
+    value, marker = host_work(city, field, work)
+    done = city.start("mc-a", json.dumps({"command": "cat", "work_dir": str(work), field: value}))
+    assert done.code == 0, done.stderr
+    assert marker.exists(), f"a gc that did not do it on the host sent {field}, and the pack does it"
+
+
+def test_host_work_the_config_omits_is_not_done(city: City) -> None:
+    work = city.root / "work"
+    work.mkdir()
+    for field in HOST_WORK:
+        host_work(city, field, work)  # what a gc older than fs.host sends: none of it is
+    # What gc staged on the host before the start, a merged settings file too.
+    (work / ".claude").mkdir()
+    (work / ".claude" / "settings.json").write_text('{"merged":true}')
+    before = {rel: (work / rel).read_bytes() for rel in tree(work)}
+    done = city.start("mc-a", json.dumps({"command": "cat", "work_dir": str(work)}))
+    assert done.code == 0, done.stderr
+    assert done.stderr == "", "nothing staged, so nothing kept or skipped"
+    assert {rel: (work / rel).read_bytes() for rel in tree(work)} == before
