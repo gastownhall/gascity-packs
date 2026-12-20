@@ -1,0 +1,21 @@
+# BEGIN AI-HUB CRG GLOBAL POLICY
+.worktrees/**
+worktrees/**
+.agents/worktrees/**
+.hermes/worktrees/**
+.test-tmp/**
+.reports/**
+.tox/**
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+.claude/worktrees/**
+.codex/worktrees/**
+.gemini/worktrees/**
+.kimi-code/worktrees/**
+.cursor/worktrees/**
+.config/worktrees/**
+.copilot/worktrees/**
+# END AI-HUB CRG GLOBAL POLICY

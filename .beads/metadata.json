@@ -1,0 +1,7 @@
+{
+  "backend": "dolt",
+  "database": "dolt",
+  "dolt_database": "gcp",
+  "dolt_mode": "server",
+  "project_id": "gc-local-9b2b3e5152bd95a242a164833daaed40"
+}
