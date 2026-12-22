@@ -565,6 +565,13 @@ test_boot_deacon_observation_query_sees_wisps_tier() {
     done
 }
 
+test_refinery_work_dir_is_per_binding() {
+    # {{.AgentBase}} is "refinery" for an unbound import and "<binding>.refinery"
+    # for a bound one, so two bindings of this pack in one rig get two checkouts.
+    grep -F 'work_dir = ".gc/worktrees/{{.Rig}}/{{.AgentBase}}"' "$GASTOWN/agents/refinery/agent.toml" >/dev/null ||
+        fail "refinery work_dir must vary with the binding; a fixed leaf makes every binding in a rig share one checkout"
+}
+
 test_refinery_direct_merge_is_worktree_safe_and_fail_closed() {
     local formula direct_block
     formula="$GASTOWN/formulas/mol-refinery-patrol.toml"
@@ -745,5 +752,6 @@ test_boot_patrol_burn_resolves_current_wisp
 test_boot_deacon_observation_query_sees_wisps_tier
 test_refinery_direct_merge_is_worktree_safe_and_fail_closed
 test_refinery_rebase_guidance_matches_the_guarded_step
+test_refinery_work_dir_is_per_binding
 
 echo "gastown pack asset tests passed"
