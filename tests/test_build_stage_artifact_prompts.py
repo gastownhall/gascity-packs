@@ -53,11 +53,37 @@ REVIEW_BUILDS = (
     ("superpowers", "superpowers-build"),
 )
 
+LAUNCHER_CHECK_CALL = f"gc_bead_id=<claimed-step-id> .gc/scripts/checks/{CHECK_SCRIPT}"
+# Packs whose prompts run the check gc resolved from the gascity pack's assets,
+# recorded as `gc.check_path`, instead of a launcher-local .gc/scripts copy.
+# The others still carry the launcher form.
+RESOLVED_CHECK_PACKS = frozenset({"superpowers"})
+# The prompt has to say which bead the value is read from, not only run it.
+RESOLVED_CHECK_CALL = (
+    "the validator is the script recorded as `gc.check_path` on the validation loop control bead "
+    "(the dependent of this step bead whose `gc.kind` is `ralph`): "
+    '`gc_bead_id=<claimed-step-id> "<gc.check_path>"`'
+)
+# Edit lanes run the validator itself. They find it from the stage's
+# build-artifact gate, since a layer can replace the review loop's check alone.
+RESOLVED_VALIDATOR_FRAGMENTS = (
+    "read `gc.check_path` from this stage's build-artifact gate, the bead in this workflow "
+    "with `gc.kind` `ralph` whose `gc.step_id` is this bead's `gc.step_id` without its last dot segment",
+    '`validator="$(dirname "$(dirname "<gc.check_path>")")/validate_build_artifact.py"`',
+)
+
+
+def pack_fragment(pack: str, fragment: str) -> str:
+    if pack in RESOLVED_CHECK_PACKS:
+        return fragment.replace(LAUNCHER_CHECK_CALL, RESOLVED_CHECK_CALL)
+    return fragment
+
+
 # Shared by every checked `{target}` prompt: validate before passing, and on a
 # repair attempt start from the validator errors.
 VALIDATION_FRAGMENTS = (
     "on the workflow root bead, not on the claimed step bead",
-    f"gc_bead_id=<claimed-step-id> .gc/scripts/checks/{CHECK_SCRIPT}",
+    LAUNCHER_CHECK_CALL,
     "fix any error before setting `gc.outcome=pass`",
     "read the validator errors from `gc.attempt_log` on the validation loop control bead",
 )
@@ -202,6 +228,7 @@ class ReviewReportPathContractTests(unittest.TestCase):
             exp_path, _, _, target = expansion_target(pack, build, "review")
             text = prompt_text(exp_path, target)
             for fragment in REVIEW_TARGET_FRAGMENTS:
+                fragment = pack_fragment(pack, fragment)
                 with self.subTest(pack=pack, fragment=fragment):
                     self.assertIn(normalize(fragment), text)
 
@@ -247,6 +274,7 @@ class SuperpowersRequirementsContractTests(unittest.TestCase):
     def test_requirements_target_repairs_from_validator_errors(self) -> None:
         text = prompt_text(self.exp_path, self.target)
         for fragment in REQUIREMENTS_TARGET_FRAGMENTS:
+            fragment = pack_fragment("superpowers", fragment)
             with self.subTest(fragment=fragment):
                 self.assertIn(normalize(fragment), text)
 
@@ -332,7 +360,15 @@ class ApplyFindingsFrontMatterTests(unittest.TestCase):
             for artifact in artifacts:
                 schema_id = f"gc.build.{artifact}.v1"
                 with self.subTest(pack=pack, lane=lane, schema=schema_id):
-                    self.assertIn(f"python3 .gc/scripts/validate_build_artifact.py --schema {schema_id} --path", text)
+                    if pack in RESOLVED_CHECK_PACKS:
+                        for fragment in RESOLVED_VALIDATOR_FRAGMENTS:
+                            self.assertIn(normalize(fragment), text)
+                        self.assertIn(f'python3 "$validator" --schema {schema_id} --path', text)
+                    else:
+                        self.assertIn(
+                            f"python3 .gc/scripts/validate_build_artifact.py --schema {schema_id} --path",
+                            text,
+                        )
                 with self.subTest(pack=pack, lane=lane, schema=schema_id, check="allowed statuses"):
                     self.assertIn(status_sentence(artifact), text)
 
@@ -347,6 +383,7 @@ class ApplyFindingsFrontMatterTests(unittest.TestCase):
                 self.assertIn("gc.build.plan_path", [k for k, _ in gascity_pack_inference_gate.BUILD_BASIC_ARTIFACT_CONTRACTS])
             text = prompt_text(exp_path, target)
             for fragment in PLAN_TARGET_FRAGMENTS:
+                fragment = pack_fragment(pack, fragment)
                 with self.subTest(pack=pack, fragment=fragment):
                     self.assertIn(normalize(fragment), text)
             with self.subTest(pack=pack, check="allowed statuses"):

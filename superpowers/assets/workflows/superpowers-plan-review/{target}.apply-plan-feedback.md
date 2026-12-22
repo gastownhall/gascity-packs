@@ -37,9 +37,15 @@ When you edit one of them:
   such as `reviewed`; record review progress in the apply summary and bead
   metadata, not in the artifact's front matter.
 - Before closing with `gc.outcome=pass`, from `$GC_RIG_ROOT`, re-run the
-  validator on every build artifact you edited and fix every reported error:
-  `python3 .gc/scripts/validate_build_artifact.py --schema gc.build.requirements.v1 --path "<requirements path>"`.
-  `python3 .gc/scripts/validate_build_artifact.py --schema gc.build.plan.v1 --path "<plan path>"`.
+  validator on every build artifact you edited and fix every reported error.
+  Read `gc.check_path` from this stage's build-artifact gate, the bead in this
+  workflow with `gc.kind` `ralph` whose `gc.step_id` is this bead's
+  `gc.step_id` without its last dot segment (not the review loop, whose check
+  can come from another layer). The validator is one directory above the one
+  holding that script, so set
+  `VALIDATOR="$(dirname "$(dirname "<gc.check_path>")")/validate_build_artifact.py"`:
+  `python3 "$VALIDATOR" --schema gc.build.requirements.v1 --path "<requirements path>"`.
+  `python3 "$VALIDATOR" --schema gc.build.plan.v1 --path "<plan path>"`.
 - On a repeated attempt (`gc.attempt` greater than 1), first read the validator
   errors from `gc.attempt_log` on the loop control bead and repair the
   artifact in place.

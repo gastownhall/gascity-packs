@@ -22,7 +22,7 @@ Update workflow root metadata before closing:
 The context file must state the loop contract: the plan-document-review lane
 writes `design_review.review_verdict=approve|iterate`; the apply-plan-feedback
 lane owns `design_review.verdict=done|iterate` for
-`.gc/scripts/checks/design-review-approved.sh`.
+the pack-owned `design-review-approved.sh` check.
 
 Close this setup bead with `gc.outcome=pass` and
 `design_review.output_path=<context path>`.
