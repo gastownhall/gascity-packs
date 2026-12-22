@@ -4534,6 +4534,60 @@ class DiscordGatewayServiceTests(unittest.TestCase):
         assert receipt is not None
         self.assertEqual(receipt["status"], "partial_failed")
 
+    def test_replay_buffered_ingress_deliveries_drops_buffer_after_max_attempts(self) -> None:
+        target = gateway_service.buffered_target(
+            "sky",
+            status="failed",
+            idempotency_key="ingress:in-rbuf-8:target:sky",
+            message="hello",
+        )
+        target["replay_attempts"] = gateway_service.BUFFERED_DELIVERY_REPLAY_MAX_ATTEMPTS - 1
+        self._write_old_ingress("in-rbuf-8", "failed", [target])
+
+        with mock.patch.object(
+            common, "deliver_session_message", side_effect=common.GCAPIError("failed with 400: bad request")
+        ):
+            stats = gateway_service.replay_buffered_ingress_deliveries()
+
+        self.assertEqual(stats["attempted"], 1)
+        self.assertEqual(stats["failed"], 1)
+        receipt = common.load_chat_ingress("in-rbuf-8")
+        assert receipt is not None
+        self.assertEqual(receipt["targets"][0]["status"], "failed")
+        self.assertEqual(
+            receipt["targets"][0]["replay_attempts"], gateway_service.BUFFERED_DELIVERY_REPLAY_MAX_ATTEMPTS
+        )
+        self.assertNotIn("buffered_delivery", receipt["targets"][0])
+
+        # Once the buffer is gone, a later pass no longer redrives the target.
+        with mock.patch.object(common, "deliver_session_message") as deliver:
+            stats = gateway_service.replay_buffered_ingress_deliveries()
+
+        deliver.assert_not_called()
+        self.assertEqual(stats["attempted"], 0)
+
+    def test_replay_buffered_ingress_deliveries_counts_attempts_and_keeps_buffer_below_cap(self) -> None:
+        self._write_old_ingress(
+            "in-rbuf-9",
+            "failed",
+            [
+                gateway_service.buffered_target(
+                    "sky",
+                    status="failed",
+                    idempotency_key="ingress:in-rbuf-9:target:sky",
+                    message="hello",
+                )
+            ],
+        )
+
+        with mock.patch.object(common, "deliver_session_message", side_effect=common.GCAPIError("boom")):
+            gateway_service.replay_buffered_ingress_deliveries()
+
+        receipt = common.load_chat_ingress("in-rbuf-9")
+        assert receipt is not None
+        self.assertEqual(receipt["targets"][0]["replay_attempts"], 1)
+        self.assertIn("buffered_delivery", receipt["targets"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

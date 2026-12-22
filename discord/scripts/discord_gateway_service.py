@@ -56,6 +56,7 @@ FAILED_RECEIPT_RETRY_SECONDS = 60
 BUFFERED_DELIVERY_REPLAY_START_DELAY_SECONDS = 5
 BUFFERED_DELIVERY_REPLAY_INTERVAL_SECONDS = 60
 BUFFERED_DELIVERY_REPLAY_LIMIT = 500
+BUFFERED_DELIVERY_REPLAY_MAX_ATTEMPTS = 10
 INGRESS_DELIVERY_PROTOCOL_VERSION = 2
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -1164,7 +1165,12 @@ def buffered_target(
     intent: str = "default",
     error: str = "",
 ) -> dict[str, Any]:
-    """Build an ingress target; failed and pending targets retain their message for replay."""
+    """Build an ingress target record carrying a buffered delivery payload.
+
+    Test/helper constructor only: production builds targets inline in
+    resume_ingress_delivery and buffers a message only on a failed target.
+    Replay only ever redrives targets whose status is "failed".
+    """
     target: dict[str, Any] = {
         "session_name": session_name,
         "status": status,
@@ -1190,6 +1196,13 @@ def _target_buffered_delivery(target: dict[str, Any]) -> dict[str, str] | None:
     if not str(target.get("session_name", "")).strip():
         return None
     return buffered_delivery_payload(message, str(buffered.get("intent", "default")))
+
+
+def _replay_attempts(target: dict[str, Any]) -> int:
+    try:
+        return max(int(target.get("replay_attempts", 0) or 0), 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _receipt_has_buffered_targets(receipt: dict[str, Any]) -> bool:
@@ -1224,7 +1237,9 @@ def replay_buffered_ingress_deliveries(
 ) -> dict[str, int]:
     """Redrive failed targets that kept their message, under the original idempotency key.
 
-    A plain GC API error keeps the target failed with its buffer so a later pass retries.
+    A plain GC API error keeps the target failed with its buffer so a later pass retries,
+    up to BUFFERED_DELIVERY_REPLAY_MAX_ATTEMPTS replays; after that the buffer is dropped
+    and the target stays failed, so a permanent 4xx is not re-POSTed forever.
     An unknown outcome or a terminal failure drops the buffer: main's protocol owns those.
     """
     stats = {"attempted": 0, "delivered": 0, "failed": 0, "skipped": 0}
@@ -1285,7 +1300,15 @@ def replay_buffered_ingress_deliveries(
                 except common.GCAPIError as exc:
                     stats["failed"] += 1
                     _log_buffered_delivery_replay(ingress_id, session_name, exc)
-                    patch = {"status": "failed", "error": str(exc), "last_replay_attempt_at": common.utcnow()}
+                    replay_attempts = _replay_attempts(target) + 1
+                    patch = {
+                        "status": "failed",
+                        "error": str(exc),
+                        "last_replay_attempt_at": common.utcnow(),
+                        "replay_attempts": replay_attempts,
+                    }
+                    if replay_attempts >= BUFFERED_DELIVERY_REPLAY_MAX_ATTEMPTS:
+                        patch["buffered_delivery"] = None
                 else:
                     stats["delivered"] += 1
                     patch = {
@@ -1404,6 +1427,9 @@ def resume_ingress_delivery(
                     },
                 )
             except common.GCAPIError as exc:
+                # Only an HTTP-error response lands here and keeps a replay buffer.
+                # A refused connection, after its in-request retries, surfaces as an
+                # unknown result and ends as delivery_unknown, which is never replayed.
                 current = persist_ingress_target_patch(
                     current,
                     target_index,
