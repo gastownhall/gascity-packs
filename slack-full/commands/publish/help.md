@@ -12,10 +12,19 @@ Differs from `reply-current`:
 Use `reply-current` when you want to thread under an inbound that just
 arrived. Use `publish` when you have something to say unconditionally.
 
+Which conversation: the session's publish targets are its 1:1 bindings
+plus the rooms it participates in. With exactly one, `publish` uses it.
+With several it refuses and lists them rather than guessing; re-run with
+`--conversation-id <id>` naming one of the listed conversations. An id
+that is not one of the session's targets is refused too, with the
+allowed ones listed. This is a fail-closed check only: gc's own send
+check stays the authority on whether the session may post there.
+
 Examples:
   gc slack publish --session gc-82783 --body "*status:* nightly run done"
   gc slack publish --session gc-83347 --body-file /tmp/digest.md
   gc slack publish --session gc-82783 --body "..." --idempotency-key cron-2026-05-02
+  gc slack publish --session gc-82783 --conversation-id C0123ROOM --body "..."   # one of several targets
   gc slack publish --session gc-82783 --body "diag" --via adapter   # bypass gc
 
 Routes through `/v0/city/<name>/extmsg/outbound` by default so peer
