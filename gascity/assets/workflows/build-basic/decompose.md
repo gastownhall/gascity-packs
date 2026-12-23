@@ -56,8 +56,15 @@ Use the convoy creation flow exactly:
 
 1. Create each work item with `gc bd create ...` and capture the returned work-item
    bead IDs. Do not use `gc bd create --root-bead`; `--root-bead` is not a
-   create flag. Attach the workflow root relationship with metadata such as
-   `gc.root_bead_id=<workflow-root-id>`.
+   create flag. Record the workflow root on each work item in the same
+   command as `gc.build.workflow_root_id=<workflow-root-id>`, passed as
+   `--metadata '{"gc.build.workflow_root_id":"<workflow-root-id>"}'`.
+   Never set `gc.root_bead_id`, `gc.kind`, `gc.formula_contract`,
+   `gc.synthetic`, `gc.synthetic_kind` or `session_id` on a work item: gc
+   reads them to classify a bead, so any of them takes it out of the work
+   class (`gc.root_bead_id` makes it a workflow graph bead), and a
+   split-store city refuses `gc bd create` for it. If `gc bd create` is refused, fail this step
+   and record the refusal; do not create work items with `gc sling`.
 2. Create and link the implementation convoy in one command:
    `gc convoy create <name> <work-item-id...> --json`.
 3. Parse `<implementation-convoy-id>` from that JSON response, then verify the
