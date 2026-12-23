@@ -14,6 +14,15 @@ artifacts from `{{artifact_root}}/code-review/`. Write the synthesized report to
 `gc.build.code_review_report_path`, which should be
 `{{artifact_root}}/code-review/review-report.md`.
 
+Check that the round reviewed one commit before you approve. Read
+`gc.build.code_review_head` from the workflow root. Every selected lane
+artifact, meaning the always-on lanes and the selected conditional lanes, must
+start with `reviewed_head: <that commit>`. Skipped conditional no-op artifacts
+are exempt. If a selected lane artifact names a different commit or none, do
+not approve: add a required finding that names each such lane and asks for it
+to be reviewed again at the pinned commit, and use `status: changes_required`.
+Name the pinned commit in the report's `## Verification` section.
+
 The synthesized report must be valid for `gc.build.review.v1`: start with YAML
 front matter containing `schema: gc.build.review.v1`, `workflow`,
 `methodology`, `producer`, `status`, and `trace`; include a Markdown coverage

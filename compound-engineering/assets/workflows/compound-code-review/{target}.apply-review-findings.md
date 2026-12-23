@@ -9,6 +9,10 @@ review-fix summary to `gc.build.review_fix_summary_path`, which should be
 `{{artifact_root}}/code-review/apply-summary.md`.
 
 Use implementation target {{implementation_target}} for any code changes.
+Commit every code change in the implementation worktree before closing, and
+record the new commit in the review-fix summary and as
+`code_review.fixed_head=<commit>`. The next round's setup pins the worktree's
+committed `HEAD`, so uncommitted changes would not be reviewed.
 Close this lane only after the review-fix artifact records changed files, tests
 run, resolved findings, and blockers. If there are no required fixes, record a
 no-op review-fix artifact instead of editing code.
