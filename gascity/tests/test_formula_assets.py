@@ -4158,6 +4158,128 @@ class FormulaAssetTests(unittest.TestCase):
                 with self.subTest(step=step_name, fragment=fragment):
                     self.assertIn(fragment, text)
 
+    def _github_issue_fix_plan_gate_texts(self) -> tuple[str, str]:
+        root = pathlib.Path(__file__).resolve().parents[1]
+        data = resolve_formula(root, "github-issue-fix")
+        steps = {step["id"]: step for step in data["steps"]}
+        implementation_plan = node_description(root, steps["implementation-plan"])
+        create_beads = node_description(root, steps["create-beads"])
+        return " ".join(implementation_plan.split()), " ".join(create_beads.split())
+
+    def test_github_issue_fix_plan_approval_binds_to_plan_digest(self) -> None:
+        implementation_plan, _ = self._github_issue_fix_plan_gate_texts()
+
+        for fragment in (
+            "approval_digest.py digest",
+            "approval_digest.py check",
+            "gc.github.implementation_plan_gate_digest",
+            "gc.github.implementation_plan_approved_digest",
+            "gc.github.implementation_plan_approved_by=human",
+            "gc bd update <root-bead-id> --set-metadata",
+        ):
+            with self.subTest(step="implementation-plan", fragment=fragment):
+                self.assertIn(fragment, implementation_plan)
+        self.assertLess(
+            implementation_plan.index("approval_digest.py digest"),
+            implementation_plan.index("gc session wait"),
+        )
+        self.assertLess(
+            implementation_plan.index("approval_digest.py check"),
+            implementation_plan.index("gc.github.implementation_plan_approved_by=human"),
+        )
+
+    def test_github_issue_fix_create_beads_checks_plan_digest_before_tasks(self) -> None:
+        _, create_beads = self._github_issue_fix_plan_gate_texts()
+
+        for fragment in (
+            "approval_digest.py check",
+            "gc.github.implementation_plan_approved_digest",
+            "status` is `approved`",
+            "gc.github.implementation_plan_approved_by=human",
+            "Exit 2",
+            "gc.outcome=fail",
+            "gc.failure_class=hard",
+        ):
+            with self.subTest(step="create-beads", fragment=fragment):
+                self.assertIn(fragment, create_beads)
+        check_at = create_beads.index("approval_digest.py check")
+        self.assertLess(check_at, create_beads.index("gc.github.create_beads_gate=waiting-human"))
+        self.assertLess(check_at, create_beads.index("after writing `tasks.md`"))
+
+    def test_github_issue_fix_create_beads_regates_unbound_plan_interactively(self) -> None:
+        _, create_beads = self._github_issue_fix_plan_gate_texts()
+
+        for fragment in (
+            "gc.github.implementation_plan_gate_bead_id` is this bead",
+            "gc bd update <root-bead-id> --set-metadata",
+            "gc.github.implementation_plan_gate=waiting-human",
+            "gc.github.implementation_plan_gate_bead_id=<this bead id>",
+            "gc.github.implementation_plan_gate_digest=<current>",
+            "gc.github.implementation_plan_gate_reason=<mismatch|unbound|status>",
+            "gc.github.implementation_plan_gate_mail_sent=false",
+            'WAIT_NOTE="Waiting for human re-approval of the changed GitHub issue fix plan on bead $GC_BEAD_ID."',
+            "gc.github.design_review_dir",
+            "implementation-plan.diff",
+            "gc.github.implementation_plan_approved_digest=<gc.github.implementation_plan_gate_digest>",
+            "Drift alone never fails this step",
+        ):
+            with self.subTest(step="create-beads", fragment=fragment):
+                self.assertIn(fragment, create_beads)
+        regate_at = create_beads.index("gc.github.implementation_plan_gate=waiting-human")
+        self.assertLess(regate_at, create_beads.index("gc.github.create_beads_gate=waiting-human"))
+        self.assertLess(regate_at, create_beads.index("after writing `tasks.md`"))
+        self.assertIn(
+            'WAIT_NOTE="Waiting for human approval to create GitHub issue fix beads on bead $GC_BEAD_ID."',
+            create_beads,
+        )
+
+    def test_github_issue_fix_create_beads_records_consumed_plan_autonomously(self) -> None:
+        _, create_beads = self._github_issue_fix_plan_gate_texts()
+
+        for fragment in (
+            "In `autonomous` or `headless` mode, an unbound plan",
+            "gc.github.implementation_plan_approved_digest=<current>",
+            "gc.github.implementation_plan_approved_by=autonomous",
+            "gc.blocked_reason=implementation-plan-not-approved",
+            "Never wait on a human for the plan in these modes",
+        ):
+            with self.subTest(step="create-beads", fragment=fragment):
+                self.assertIn(fragment, create_beads)
+        self.assertLess(
+            create_beads.index("gc.github.implementation_plan_approved_by=autonomous"),
+            create_beads.index("gc.github.create_beads_gate=waiting-human"),
+        )
+
+    def test_github_issue_fix_plan_digest_binding_documented_for_overrides(self) -> None:
+        root = pathlib.Path(__file__).resolve().parents[1]
+        apply_step = (
+            root
+            / "assets"
+            / "workflows"
+            / "github-issue-fix-design-review-work"
+            / "{target}.apply-design-review-findings.md"
+        ).read_text(encoding="utf-8")
+        apply_normalized = " ".join(apply_step.split())
+        for fragment in (
+            "Never write `gc.github.implementation_plan_gate*`",
+            "`gc.github.implementation_plan_approved_digest`",
+            "`gc.github.implementation_plan_approved_by`",
+            "cannot approve its own edits",
+        ):
+            with self.subTest(step="apply-design-review-findings", fragment=fragment):
+                self.assertIn(fragment, apply_normalized)
+
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        for heading in ("### Implementation Plan", "### Create Beads"):
+            start = readme.index(heading + "\n")
+            end = readme.find("\n### ", start + len(heading))
+            section = readme[start : end if end != -1 else len(readme)]
+            for fragment in ("approval_digest.py", "gc.github.implementation_plan_approved_digest"):
+                with self.subTest(section=heading, fragment=fragment):
+                    self.assertIn(fragment, section)
+        override_contract = readme[readme.index("## Stable Workflow Override Interface") : readme.index("### GitHub Issue Triage")]
+        self.assertIn("gc.github.implementation_plan_approved_by", override_contract)
+
     def test_github_issue_fix_reviews_implementation_plan_without_design_alias_step(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[1]
         data = resolve_formula(root, "github-issue-fix")

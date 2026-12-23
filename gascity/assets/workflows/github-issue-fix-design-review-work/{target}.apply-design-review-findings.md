@@ -21,3 +21,10 @@ For every attempt, write:
 Close with `gc.outcome=pass`, `design_review.verdict=done|iterate`,
 `design_review.output_path=<apply-summary path>`, and
 `gc.continuation_group=design-review-fixes`. Do not edit source files.
+
+Never write `gc.github.implementation_plan_gate*`,
+`gc.github.implementation_plan_approved_digest` or
+`gc.github.implementation_plan_approved_by`: a review cannot approve its own
+edits. Only a `status` change leaves the plan digest unchanged; in
+`interactive` mode, `create-beads` re-gates any other edit with the human
+before it decomposes the plan.
