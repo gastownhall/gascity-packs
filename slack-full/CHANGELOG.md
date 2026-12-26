@@ -10,6 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Accepted text publishes retain delivery on readback failure** (gp-yj6n).
+  A Slack timestamp now means delivered, with readback uncertainty in metadata.
+  Keyed retries recheck the original timestamp without reposting; the three
+  text CLIs exit zero on an accepted timestamp and warn on stderr when readback
+  is unconfirmed. Their full JSON envelopes retain receipt metadata. Redundant
+  mailto/tel auto-link labels normalize without losing different destinations.
+  See [delivery evidence](docs/delivery-evidence.md).
+
+
 - **A HOME-less rebuild no longer uses a shared, guessable build cache.**
   When HOME, XDG_CACHE_HOME and GOCACHE are unset, `adapter/run.sh` used to
   build with `$TMPDIR/gc-slack-adapter-gocache` and
@@ -88,7 +97,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reply-current` (legacy and company paths), `publish`,
   `publish-to-channel`, `upload --initial-comment`, and `delegate` now
   neutralize tildes that would pair into unintended Slack strikethrough
-  ("~$58.5k … ~$16.5k" rendered half a runway summary struck through).
+  ("~$40.5k … ~$12.5k" rendered half a runway summary struck through).
   Slack mrkdwn has no escape sequence, so accidental delimiter tildes
   are substituted with the visually identical U+223C TILDE OPERATOR —
   but only on lines where a pair could actually form: lone tildes keep
@@ -107,7 +116,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deliberately out of scope: its milestone summary, field values, and
   rollup items are rendered as mrkdwn by the Go Block Kit renderer,
   downstream of this Python guard, so a payload carrying
-  "~$58.5k … ~$16.5k" still strikes through (titles are `plain_text`
+  "~$40.5k … ~$12.5k" still strikes through (titles are `plain_text`
   and unaffected). That surface predates this change and guarding it
   would need a second implementation of the heuristic in Go plus a
   `gc-slack-cli` rebuild; tracked as gp-x5bdy.
