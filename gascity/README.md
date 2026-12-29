@@ -23,45 +23,37 @@ with `gc init ~/my-city`, and start it from the city directory with
 repository. If the city and rig already exist, use their configured
 imports and verify them before launching a workflow.
 
-1. Import formulas, claim command, and rig roles. From city directory:
+1. From the city directory, identify the rig name with `gc rig list`. For a
+   new setup, import both packs. Substitute your registered rig name for
+   `your-project`. In an existing city, reuse the configured bindings and
+   source versions.
 
    ```sh
-   gc import add --name gc https://github.com/gastownhall/gascity-packs.git//gascity
+   gc import add --name gc https://github.com/gastownhall/gascity-packs/tree/main/gascity
+   gc import add --rig your-project --name gc https://github.com/gastownhall/gascity-packs/tree/main/gascity/roles
+   gc import install
    ```
 
-   Then add rig-scoped roles in `city.toml` and run `gc import install`:
+   The city import provides formulas and the claim command. The rig import
+   provides worker roles. Both are required. The rig must already exist
+   before you add its import.
 
-   ```toml
-   [[rigs]]
-   name = "your-project"
-
-   [rigs.imports.gc]
-   source = "https://github.com/gastownhall/gascity-packs.git//gascity/roles"
-   ```
-
-   Both imports are required. The rig-scoped roles pack supplies agents but,
-   by design, rig imports do not register city commands; importing roles alone
-   renders prompts that reference the city-scoped claim command without installing it.
-   Keep the top-level Gas City pack imported at city scope.
-
-   (Contributors hacking on packs can point this source at a local clone.)
-
-2. Create a bead describing what you want built, and sling the starter
-   factory at it:
+2. From the city, confirm the workflow and create the bead in the target
+   rig's store. Replace `your-bead-id` with the ID returned by the create
+   command before running `gc sling`.
 
    ```sh
-   gc bd create "Add a --json flag to the export command"
-   gc sling gc.run-operator <bead-id> --on build-basic \
+   gc formula list
+   gc bd create "Add a --json flag to the export command" --rig your-project
+   gc sling your-project/gc.run-operator your-bead-id --on build-basic \
      --var artifact_root=plans/json-flag/build
    ```
 
-3. Confirm the workflow is visible with `gc formula list`, and observe
-   execution with `gc status` and `gc session logs <name>`. The workflow walks
-   requirements → plan → plan review →
-   decompose → parallel implementation → a three-lane starter review
-   (acceptance, test evidence, simplicity) → finalize. Attach to any agent
-   session with `gc session attach <name>`, or inspect the workflow root
-   bead as stages record their artifacts.
+3. Observe execution with `gc status` and `gc session logs <name>`. The
+   workflow walks requirements → plan → plan review → decompose → parallel
+   implementation → a three-lane starter review (acceptance, test evidence,
+   simplicity) → finalize. Inspect the workflow root bead as stages record
+   their artifacts.
 
 4. Read the results under `artifact_root` in your rig: `requirements.md`,
    the implementation plan, review reports, and `factory-run.md` — a short
@@ -130,7 +122,7 @@ gc formula show implement --json
 Launch implementation directly against an approved implementation convoy:
 
 ```sh
-gc sling gc.run-operator <convoy-id> --on implement \
+gc sling your-project/gc.run-operator <convoy-id> --on implement \
   --var context_path=<optional-context-yaml> \
   --var drain_policy=separate
 ```
