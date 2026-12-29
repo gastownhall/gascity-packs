@@ -17,9 +17,11 @@ publish. It ships three things:
 
 ## Quick Start: your first build
 
-Prerequisites: Gas City installed and a city running (`gc init`, `gc start`),
-and your project added as a rig (`gc rig add .` inside the repo). See the
-[repository README](../README.md) for the from-scratch path.
+Install [Gas City](https://github.com/gastownhall/gascity), initialize a city
+with `gc init ~/my-city`, and start it from the city directory with
+`gc start`. Add the project as a rig with `gc rig add .` from the project
+repository. If the city and rig already exist, use their configured
+imports and verify them before launching a workflow.
 
 1. Import formulas, claim command, and rig roles. From city directory:
 
@@ -53,7 +55,9 @@ and your project added as a rig (`gc rig add .` inside the repo). See the
      --var artifact_root=plans/json-flag/build
    ```
 
-3. Watch it run. The workflow walks requirements → plan → plan review →
+3. Confirm the workflow is visible with `gc formula list`, and observe
+   execution with `gc status` and `gc session logs <name>`. The workflow walks
+   requirements → plan → plan review →
    decompose → parallel implementation → a three-lane starter review
    (acceptance, test evidence, simplicity) → finalize. Attach to any agent
    session with `gc session attach <name>`, or inspect the workflow root

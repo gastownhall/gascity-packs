@@ -21,80 +21,18 @@ For the full model (cities, rigs, formulas, beads, runtime providers) see the
   </a>
 </p>
 
-## Start here: first build in about ten minutes
+## Start here
 
-If you just installed Gas City and want a working multi-agent build factory,
-this is the shortest path. Each step is copy-pasteable; swap names to taste.
+1. [Install Gas City](https://github.com/gastownhall/gascity), start a city,
+   and add the project repository as a rig.
+2. Follow the [Base Pack quick start](gascity/README.md#quick-start-your-first-build)
+   to install the city formulas and rig roles, create the target bead, and
+   launch the starter workflow.
+3. Use the table below to choose another methodology. Each pack documents
+   its own import, formula, and required inputs.
 
-1. **Install Gas City and start a city** (skip steps you have already done):
-
-   ```sh
-   brew install gascity
-   gc init ~/my-city
-   cd ~/my-city
-   gc start
-   ```
-
-2. **Add the repository you want agents to work on as a rig:**
-
-   ```sh
-   git clone https://github.com/you/your-project
-   cd your-project
-   gc rig add .
-   ```
-
-3. **Import the base pack.** From the city directory:
-
-   ```sh
-   gc import add --name gc https://github.com/gastownhall/gascity-packs.git//gascity
-   ```
-
-   This writes the import, fetches the latest release, and pins it in
-   `packs.lock` — no clone needed. (`gc import upgrade gc` moves the pin
-   later; contributors hacking on the packs themselves can point `source`
-   at a local clone instead.)
-
-4. **Import the rig roles** in your city's `city.toml`. Rig-scoped imports
-   are declared on the rig entry:
-
-   ```toml
-   [[rigs]]
-   name = "your-project"
-
-   [rigs.imports.gc]
-   source = "https://github.com/gastownhall/gascity-packs.git//gascity/roles"
-   ```
-
-   The city-level import provides the workflow formulas and the `gc.mayor`
-   coordinator skill; the rig-level `roles` import provides the worker agents
-   (`gc.implementation-worker`, `gc.requirements-planner`, and friends) that
-   the formulas route work to. Run `gc import install` after editing to
-   fetch anything newly referenced.
-
-5. **Run your first build.** Create a bead describing the goal, then launch
-   the starter factory against it:
-
-   ```sh
-   gc bd create "Add a --json flag to the export command"
-   gc sling gc.run-operator <bead-id> --on build-basic \
-     --var artifact_root=plans/json-flag/build
-   ```
-
-   `build-basic` walks requirements → plan → plan review → decomposition →
-   parallel implementation → a three-lane review fanout → finalize. Artifacts
-   (requirements, plan, review reports, and a `factory-run.md` summary) land
-   under `artifact_root` in your rig.
-
-6. **Pick a methodology when you want more opinion.** The four methodology
-   packs below replace `build-basic`'s stages with vendored, battle-tested
-   processes while keeping the same launch shape — import one at city scope
-   and sling its build formula instead (for example `--on bmad-build`):
-
-   ```sh
-   gc import add https://github.com/gastownhall/gascity-packs.git//bmad
-   ```
-
-   Each pack's README has its own quick start.
+The base pack quick start owns the full walkthrough. Use a disposable city
+when exploring a new setup and the configured imports for an existing city.
 
 ## Which build pack should I use?
 
