@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Callable, Dict, List
 
 import pytest
 from cityharness import City, make_city
@@ -144,6 +144,86 @@ def test_spawn_dir_is_tmpfs_and_private(tmp_path: Path) -> None:
     shm.mkdir()
     fallback = Path(spawnfile.directory("d" * 64, run_user=str(tmp_path / "absent"), shm=str(shm), uid=os.getuid()))
     assert fallback == shm / f"gc-herdr-core-{os.getuid()}" / ("d" * 64)
+
+
+def unrecognized_confstr(name: str) -> str:  # noqa: D103
+    raise ValueError("unrecognized configuration name")
+
+
+def getconf_answering(stdout: str, calls: List[List[str]]) -> Callable[..., "subprocess.CompletedProcess[str]"]:  # noqa: D103
+    def run(argv: List[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+    return run
+
+
+def test_macos_user_temp_falls_back_to_getconf_when_confstr_is_unrecognized(monkeypatch: pytest.MonkeyPatch) -> None:
+    # CPython has no CS_DARWIN_USER_TEMP_DIR in os.confstr_names, so
+    # os.confstr raises ValueError on every macOS build.
+    calls: List[List[str]] = []
+    monkeypatch.setattr(os, "confstr", unrecognized_confstr)
+    monkeypatch.setattr(subprocess, "run", getconf_answering("/var/folders/ab/xyz/T/\n", calls))
+    assert spawnfile._darwin_user_temp("darwin") == "/var/folders/ab/xyz/T/"
+    assert calls == [["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"]]
+
+
+def test_macos_user_temp_prefers_confstr_when_it_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: List[List[str]] = []
+    monkeypatch.setattr(os, "confstr", lambda name: "/var/folders/cd/uvw/T/")
+    monkeypatch.setattr(subprocess, "run", getconf_answering("/elsewhere/", calls))
+    assert spawnfile._darwin_user_temp("darwin") == "/var/folders/cd/uvw/T/"
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        FileNotFoundError("/usr/bin/getconf"),
+        subprocess.CalledProcessError(1, ["/usr/bin/getconf"]),
+        subprocess.TimeoutExpired(["/usr/bin/getconf"], 5),
+    ],
+)
+def test_macos_user_temp_is_none_when_getconf_fails(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
+    def run(argv: List[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise failure
+
+    monkeypatch.setattr(os, "confstr", unrecognized_confstr)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert spawnfile._darwin_user_temp("darwin") is None
+
+
+def test_macos_user_temp_is_none_for_an_empty_getconf_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "confstr", unrecognized_confstr)
+    monkeypatch.setattr(subprocess, "run", getconf_answering("\n", []))
+    assert spawnfile._darwin_user_temp("darwin") is None
+
+
+def test_user_temp_is_not_consulted_off_macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: List[List[str]] = []
+    monkeypatch.setattr(os, "confstr", unrecognized_confstr)
+    monkeypatch.setattr(subprocess, "run", getconf_answering("/var/folders/ab/xyz/T/", calls))
+    assert spawnfile._darwin_user_temp("linux") is None
+    assert calls == []
+
+
+def test_spawn_dir_uses_the_macos_user_temp_without_run_user_or_shm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    temp = tmp_path / "T"
+    temp.mkdir()
+    monkeypatch.setattr(spawnfile, "_darwin_user_temp", lambda: str(temp))
+    city_dir = Path(spawnfile.directory("e" * 64, run_user=str(tmp_path / "absent"), shm=str(tmp_path / "no-shm")))
+    assert city_dir == temp / "gc-herdr-core" / ("e" * 64)
+    for level in (city_dir, city_dir.parent):
+        assert stat.S_IMODE(level.stat().st_mode) == 0o700
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs macOS and /usr/bin/getconf")
+def test_macos_user_temp_resolves_on_this_host() -> None:
+    temp = spawnfile._darwin_user_temp()
+    assert temp is not None and os.path.isdir(temp)
+    assert os.path.realpath(temp) == os.path.realpath(
+        subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True, check=True).stdout.strip()
+    )
 
 
 def test_spawn_file_is_exclusive_private_and_never_follows_links(tmp_path: Path) -> None:
