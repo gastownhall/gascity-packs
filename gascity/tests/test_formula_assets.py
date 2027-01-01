@@ -6751,7 +6751,7 @@ description = "Override sink that writes the base triage report contract."
         self.assertEqual(result.returncode, 1)
         self.assertIn("ERROR: gc bd show design-bead failed", result.stderr)
         self.assertIn("DESIGN_SHOW_FAILURE", result.stderr)
-        # `trap 'rm -f "$GC_ERR"' EXIT INT TERM HUP` actually reclaims the file.
+        # The gate's EXIT trap actually reclaims the file.
         self.assertEqual(leaked, [])
 
     def test_implementation_review_check_notes_parent_show_stderr(self) -> None:
