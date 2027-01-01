@@ -126,6 +126,7 @@ def pr_snapshot(url: str) -> dict[str, Any]:
         "head_ref": string_or_empty(head.get("ref")),
         "head_repo": nested_full_name(head.get("repo")),
         "base_ref": string_or_empty(base.get("ref")),
+        "base_sha": string_or_empty(base.get("sha")),
         "base_repo": nested_full_name(base.get("repo")),
         "html_url": string_or_empty(data.get("html_url")) or ref.canonical_url,
         "api_url": string_or_empty(data.get("url")),
