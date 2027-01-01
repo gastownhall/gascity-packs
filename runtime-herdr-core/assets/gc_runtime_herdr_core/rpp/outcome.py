@@ -68,6 +68,8 @@ class InputOutcome:
 
     word: OutcomeWord
     detail: str = ""
+    note: str = ""
+    """What the op says on stderr when the text was delivered anyway."""
 
     @property
     def delivered(self) -> bool:
@@ -107,9 +109,10 @@ def outcome_result(op: InputOp, outcome: InputOutcome, redactor: Redactor) -> Op
     if not allowed(op, outcome.word):
         raise ValueError(f"{op} may not answer {outcome.word!r}")
     detail = clean_detail(outcome.detail, redactor)
+    note = clean_detail(outcome.note, redactor)
     if outcome.word == "delivered":
-        return OpResult.ok()
+        return OpResult(ExitCode.OK, b"", note)
     if outcome.word == "delivered_unobserved":
-        return OpResult.ok(_line(outcome.word, detail))
+        return OpResult(ExitCode.OK, _line(outcome.word, detail), note)
     message = outcome.word + (f": {detail}" if detail else "")
     return OpResult(ExitCode.INPUT_OUTCOME, _line(outcome.word, detail), message)

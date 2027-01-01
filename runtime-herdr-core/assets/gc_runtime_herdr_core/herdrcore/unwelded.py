@@ -87,6 +87,7 @@ from .lifecycle import (
     recycle_before_start,
     run_session_steps,
 )
+from .claudetext import session_is_claude
 from .metastore import seed
 from .provisioned import Provisioned, SessionSteps, steps_of
 from .reads import list_city, session_arg
@@ -198,7 +199,10 @@ def _launch(ctx: OpContext, name: str, cfg: StartConfig) -> OpResult:
         if record is not None:
             values.update(record.values)
             deferred.append(record.steps)
-        return Plan(meta=seed(name, cfg.env, work_dir=cfg.work_dir, values=values), replaced=records)
+        return Plan(
+            meta=seed(name, cfg.env, work_dir=cfg.work_dir, values=values, claude=session_is_claude(cfg.env, cfg.command)),
+            replaced=records,
+        )
 
     created, scoped = create(ctx, client, hc_bin, name, cfg, warnings, plan)
     # A failure or a cancel from here on leaves the box for gc's failed-start

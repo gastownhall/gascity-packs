@@ -677,6 +677,43 @@ anything is written), `blocked` (the core refuses a `send` as `blocked`),
 `terminal.get`, is done and its reply dropped, as a lost connection or a
 send held past the deadline) and `dead` (every record reads finished).
 
+## Claude sessions: multi-line text
+
+Claude Code wraps a multi-line terminal paste in a pasted-content block and does not obey it unless the user's own
+message asks it to. For a session whose agent is Claude, `nudge` and the first turn (the start config's `nudge`) send
+multi-line text (any `\n` or `\r`) as a file and type one line naming it:
+
+- **Startup prompt:** written when `start` types the config's `nudge` itself, to
+  `<pack state>/prompts/<gc.obj>/startup-prompt.md`; the line is `Gas City sent you your startup prompt in <path>. Read
+  that file and follow it now.` A first line shaped `[city] rig/agent • time` stays in front of it. A resumed start
+  writes the file again. `launch` types nothing: when gc queues the first turn itself
+  (`prompt_delivery = "nudge-fallback"`) it arrives through `nudge`, as a nudge file below, without the beacon.
+- **Nudge:** `<pack state>/prompts/<gc.obj>/nudge-<unixnano>[-<n>].md`, a name never reused (a counter breaks a tie within one clock tick); the line is `Gas City sent you a message for this
+  session in <path>. Read that file and act on it now.`
+- **Single-line text** is typed with no file, for every provider; a line break that ends it is dropped for a Claude
+  session, and text of nothing but line breaks is `not_sent` with nothing typed. So is multi-line text for every provider
+  that is not Claude: nothing about them changes and no `prompts` directory is created.
+- **Files:** the directory is mode 0700 and each file 0600. A nudge file older than 24 hours is removed when the next
+  nudge file is written, except the file of the first nudge hc took (recorded in `first-nudge` once its line was
+  delivered): gc queues the role prompt as the first nudge, and the line typed after a compaction or `/clear` still
+  names it. A nudge file whose line hc refused to type is removed at once. `stop` and the inventory's metadata garbage collection remove the whole directory with the
+  incarnation's metadata. A nudge that races `stop` can recreate the directory after that; the garbage collection also
+  removes a directory with no metadata and no live terminal once everything in it is older than the collection age.
+- **When the metadata cannot be read** and the record shows a Claude program (it reports itself as `claude`, or its
+  foreground process is a claude executable or script), the answer is `not_sent` and nothing is typed: a pasted block
+  would be counted delivered and ignored. For any other program the text is typed as for a program other than Claude,
+  and the op's stderr says why.
+- **When the file cannot be written** the answer is `not_sent` with the reason and nothing is typed; there is no paste
+  fallback.
+- **Which sessions are Claude:** decided once at start from gc's provider name (`GC_PROVIDER`) and the command, and
+  kept in the incarnation's metadata (never shown by `get-meta` or `observe`). The provider `claude` is Claude. A
+  provider gc maps to another family (for example `codex`, `copilot`, `opencode`, `cursor`) is not, even behind a
+  `claude` executable. For an empty or custom provider the basename of the command's first word decides: `claude` is
+  Claude. When that cannot decide, the session is treated as not Claude. Metadata written before this existed reads as
+  not Claude; metadata that cannot be read at delivery is handled as above.
+
+Verify: `python -m pytest tests/unit/test_herdrcore_claudetext.py -q` (a Linux host; the city tier reads `/proc`).
+
 ## Foundations
 
 - **One dispatch for every transport.** A handler gets an `OpRequest` (op,
