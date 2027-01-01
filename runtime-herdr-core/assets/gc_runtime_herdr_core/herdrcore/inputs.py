@@ -50,10 +50,11 @@ from ..hc.errors import HcError, HcGateError, HcRpcError, HcUnreachable
 from ..hc.types import SendResult, Terminal
 from ..rpp.frozen import frozen
 from ..rpp.ops import OpResult
+from ..rpp.statedir import StateDirError
 from ..rpp.outcome import InputOp, InputOutcome, OutcomeWord, outcome_result
-from . import activity
+from . import activity, claudetext
 from .context import OpContext
-from .reads import list_city, unreachable
+from .reads import list_city, read_meta_or_why, unreachable
 from .records import is_intact, newest, object_of
 
 GONE_KINDS: Final = frozenset({"not_found", "finished"})
@@ -241,14 +242,88 @@ def _sent(result: SendResult) -> InputOutcome:
     return InputOutcome("delivered")
 
 
-def deliver(ctx: OpContext, client: HcClient, record: Terminal, text: str, *, retry_unavailable: bool = False) -> Answer:
-    """Send ``text`` to ``record``.
+def _claude_safe(ctx: OpContext, record: Terminal, text: str, startup: bool) -> Tuple[Union[str, InputOutcome], str, str]:
+    """What to type for ``text``: itself, unless ``record`` is a Claude-family
+    session and ``text`` has several lines. Claude Code does not obey a
+    multi-line paste, so that text goes to an owner-only file
+    (:mod:`.claudetext`) and the one line naming it is typed; when the file
+    cannot be written nothing is typed. When the session's metadata cannot
+    say whether it is Claude's but the record itself shows a Claude program,
+    nothing is typed either: a pasted block would be counted delivered and
+    ignored. A one-line text a newline ends is typed without it for a Claude
+    session, whose Enter is the send itself; text of nothing but line
+    breaks types nothing. The second item is a note for the op's stderr: why
+    the metadata could not be read, for a program other than Claude. The
+    third is the path of the nudge file written for this send, or empty."""
+    lines = claudetext.strip_trailing_newlines(text)
+    one_line = not claudetext.is_multiline(lines)
+    if one_line and lines == text:
+        return text, "", ""
+    meta, why = read_meta_or_why(ctx, record)
+    obj = object_of(record)
+    if why or meta is None:
+        if one_line:
+            return text, "", ""
+        if claudetext.looks_like_claude(record):
+            reason = why or "the record carries no incarnation metadata"
+            return InputOutcome("not_sent", f"the session's metadata cannot be read ({reason}) and the session runs Claude Code; nothing was typed"), "", ""
+        return text, (f"the session's metadata cannot be read ({why}): its text is typed as for a program other than Claude" if why else ""), ""
+    if not meta.claude or obj is None:
+        return text, "", ""
+    if one_line:
+        if not lines:
+            return InputOutcome("not_sent", "the text is only line breaks and a Claude session takes none; nothing was typed"), "", ""
+        return lines, "", ""
+    try:
+        if startup:
+            path = claudetext.write_message(ctx, obj, claudetext.STARTUP_FILE, text)
+            return claudetext.startup_line(text, path), "", ""
+        claudetext.prune(ctx, obj, ctx.host.now_ms() / 1000.0)
+        path = claudetext.write_nudge(ctx, obj, text)
+        return claudetext.nudge_line(path), "", path
+    except (StateDirError, OSError) as err:
+        return InputOutcome("not_sent", f"the message file for a Claude session cannot be written; nothing was typed: {err}"), "", ""
+
+
+def _settle_nudge_file(ctx: OpContext, record: Terminal, path: str, answer: Answer) -> None:
+    """After the send of the line naming ``path``: a refusal means nothing
+    was typed, so the file goes; a delivered line makes it the incarnation's
+    first nudge file when none is yet. An answer that cannot say leaves the
+    file as it is."""
+    if not isinstance(answer, InputOutcome):
+        return
+    if not answer.delivered:
+        claudetext.discard_nudge(path)
+        return
+    obj = object_of(record)
+    if obj is not None:
+        claudetext.mark_first_delivered(ctx, obj, path)
+
+
+def deliver(
+    ctx: OpContext, client: HcClient, record: Terminal, text: str, *, retry_unavailable: bool = False, startup: bool = False
+) -> Answer:
+    """Send ``text`` to ``record``; ``startup`` marks the session's startup
+    prompt. For a Claude-family session multi-line text is sent as one line
+    naming a file (:func:`_claude_safe`).
 
     A send whose request reached hc whole is delivered unless hc answers
     that nothing was typed: hc finishes a send after its client stops
     waiting, so one it still holds for a person's pause, or whose reply was
     lost, is typed, and answering it as anything gc retries would make gc's
     queue send it again."""
+    typed, note, nudge_file = _claude_safe(ctx, record, text, startup)
+    if isinstance(typed, InputOutcome):
+        return typed
+    answer = _type(ctx, client, record, typed, retry_unavailable)
+    if nudge_file:
+        _settle_nudge_file(ctx, record, nudge_file, answer)
+    if note and isinstance(answer, InputOutcome) and answer.delivered:
+        return InputOutcome(answer.word, answer.detail, note)
+    return answer
+
+
+def _type(ctx: OpContext, client: HcClient, record: Terminal, text: str, retry_unavailable: bool) -> Answer:
     while True:
         try:
             result = client.send(record.address, text)

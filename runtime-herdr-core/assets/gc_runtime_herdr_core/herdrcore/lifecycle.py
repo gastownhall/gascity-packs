@@ -131,7 +131,7 @@ from ..rpp.ops import OpError, OpResult
 from ..rpp.outcome import InputOutcome
 from ..rpp.statedir import StateDirError
 from ..rpp.wire import KillOutcome, StartConfig, WireError, parse_kill_object_request, parse_start_config
-from . import activity, provisioned, shim, spawnfile
+from . import activity, claudetext, provisioned, shim, spawnfile
 from .appvis import app_labels
 from .attach import attached, viewer_targets
 from .command import run_bounded
@@ -140,6 +140,7 @@ from .context import OpContext
 from .core import core_env, ensure_core
 from .corescan import nothing_runs
 from .envplan import STRIPPED, scope_env, scope_prefix, with_gc_home
+from .claudetext import session_is_claude
 from .metastore import Meta, MetaError, seed
 from .naming import LABEL_OBJ, LABEL_PID, LABEL_REFUSED, LABEL_SESSION, new_object_nonce, session_labels, terminal_name
 from .procs import (
@@ -407,6 +408,7 @@ def forget(ctx: OpContext, obj: Optional[str]) -> None:
         meta_store(ctx).remove(obj)
     except MetaError:
         pass
+    claudetext.remove_all(ctx.pack_state, obj)
     activity.forget(ctx, [obj])
 
 
@@ -820,7 +822,7 @@ def _start(ctx: OpContext, name: str, cfg: StartConfig) -> OpResult:
         if refused is not None:
             raise OpError(refused.message, refused.code)
         recycle_before_start(ctx, client, name, records, warnings)
-        return Plan(meta=seed(name, cfg.env, work_dir=cfg.work_dir), replaced=[])
+        return Plan(meta=seed(name, cfg.env, work_dir=cfg.work_dir, claude=session_is_claude(cfg.env, cfg.command)), replaced=[])
 
     record, scoped = create(ctx, client, hc_bin, name, cfg, warnings, plan)
     # A failure or a cancel from here on leaves the box, as a dead one stays
@@ -1227,11 +1229,14 @@ def first_turn(ctx: OpContext, client: HcClient, name: str, record: Terminal, cf
     if isinstance(ready, str):
         return _unconfirmed(ctx, name, record, f"the first turn was withheld: {ready}")
     target, unready = (ready.terminal, ready.why) if isinstance(ready, _Unready) else (ready, "")
-    result = deliver(ctx, client, target, cfg.nudge, retry_unavailable=True)
+    result = deliver(ctx, client, target, cfg.nudge, retry_unavailable=True, startup=True)
     if not isinstance(result, InputOutcome) or not result.delivered:
         why = result.detail if isinstance(result, Unknown) else (result.detail or result.word)
         return _unconfirmed(ctx, name, record, f"the first turn was not delivered: {why}")
-    return f"the first turn was typed without readiness: {unready}" if unready else None
+    warnings = [f"the first turn was typed without readiness: {unready}"] if unready else []
+    if result.note:
+        warnings.append(result.note)
+    return "; ".join(warnings) or None
 
 
 def _unconfirmed(ctx: OpContext, name: str, record: Terminal, detail: str) -> str:

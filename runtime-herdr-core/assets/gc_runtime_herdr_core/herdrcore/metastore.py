@@ -54,6 +54,10 @@ class Meta:
     boot: str = ""
     """The boot :attr:`pid_start` counts from (:meth:`.procs.ProcSource.boot`):
     the kernel's boot id on Linux, empty where the token is a wall-clock time."""
+    claude: bool = False
+    """Whether the session's agent is Claude Code (:func:`.claudetext.is_claude_session`),
+    decided once at start. Never part of :attr:`values`, so ``get-meta`` and
+    ``observe`` do not show it; a file written before it existed reads false."""
 
     def identity(self) -> Dict[str, str]:
         """The identity keys the incarnation has a value for."""
@@ -83,17 +87,25 @@ class Meta:
             "pid": self.pid,
             "pid_start": self.pid_start,
             "boot": self.boot,
+            "claude": self.claude,
         }
         return (dumps(doc) + "\n").encode("ascii")
 
 
-def seed(session: str, env: Mapping[str, str], *, work_dir: str, values: Optional[Mapping[str, str]] = None) -> Meta:
+def seed(
+    session: str,
+    env: Mapping[str, str],
+    *,
+    work_dir: str,
+    values: Optional[Mapping[str, str]] = None,
+    claude: bool = False,
+) -> Meta:
     """A new incarnation's metadata: ``values`` (default none), then each
     non-empty :data:`~..rpp.wire.LAUNCH_KEYS` value of its start
-    environment over them."""
+    environment over them. ``claude`` is the start's decision."""
     seeded = dict(values or {})
     seeded.update((key, env[key]) for key in LAUNCH_KEYS if env.get(key, ""))
-    return Meta(session=session, values=seeded, gc_bin=env.get("GC_BIN", ""), work_dir=work_dir)
+    return Meta(session=session, values=seeded, gc_bin=env.get("GC_BIN", ""), work_dir=work_dir, claude=claude)
 
 
 class MetaStore:
@@ -125,6 +137,7 @@ class MetaStore:
                 pid=doc.int_or("pid", 0),
                 pid_start=doc.str_or("pid_start", ""),
                 boot=doc.str_or("boot", ""),
+                claude=doc.bool_or("claude", False),
             )
         except JsonShapeError as err:
             raise MetaError(f"metadata file for {obj}: {err}") from None

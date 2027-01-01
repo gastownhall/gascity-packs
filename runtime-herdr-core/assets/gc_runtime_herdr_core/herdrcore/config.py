@@ -183,8 +183,11 @@ def write_hc_config(paths: HcPaths) -> None:
         write_private_file(paths.config_file, wanted)
 
 
-def write_private_file(path: str, data: bytes, *, mode: int = 0o600) -> None:
-    """Replace ``path`` with ``data`` atomically: a private temp file, then rename."""
+def write_private_file(path: str, data: bytes, *, mode: int = 0o600, replace: bool = True) -> None:
+    """Replace ``path`` with ``data`` atomically: a private temp file, then
+    rename. With ``replace`` false the file is created only when ``path`` is
+    free (a hard link, never a rename over it) and :class:`FileExistsError`
+    is raised otherwise."""
     directory = os.path.dirname(path)
     tmp = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
@@ -200,10 +203,15 @@ def write_private_file(path: str, data: bytes, *, mode: int = 0o600) -> None:
         raise
     os.close(fd)
     try:
-        os.rename(tmp, path)
+        if replace:
+            os.rename(tmp, path)
+        else:
+            os.link(tmp, path)
     except BaseException:
         os.unlink(tmp)
         raise
+    if not replace:
+        os.unlink(tmp)
 
 
 def read_private_file(path: str, *, limit: int = 1 << 20) -> Optional[bytes]:

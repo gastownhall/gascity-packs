@@ -42,6 +42,7 @@ from ..rpp.wire import (
     rfc3339_ms,
 )
 from .context import Host, OpContext
+from . import claudetext
 from .metastore import Meta, MetaError, MetaStore
 from .naming import LABEL_CITY, LABEL_SESSION, city_label
 from .procs import ProcError, Snapshot, expand_names, find_agent, is_launching, opaque_under
@@ -83,15 +84,21 @@ def meta_store(ctx: OpContext) -> MetaStore:
     return MetaStore(ctx.state_dir("meta"))
 
 
-def read_meta(ctx: OpContext, record: Terminal) -> Tuple[Optional[Meta], bool]:
-    """The record's metadata and whether it was readable."""
+def read_meta_or_why(ctx: OpContext, record: Terminal) -> Tuple[Optional[Meta], str]:
+    """The record's metadata and, when it cannot be read, why (else ``""``)."""
     obj = object_of(record)
     if obj is None:
-        return None, True
+        return None, ""
     try:
-        return meta_store(ctx).read(obj), True
-    except (MetaError, StateDirError, OSError):
-        return None, False
+        return meta_store(ctx).read(obj), ""
+    except (MetaError, StateDirError, OSError) as err:
+        return None, f"{type(err).__name__}: {err}"
+
+
+def read_meta(ctx: OpContext, record: Terminal) -> Tuple[Optional[Meta], bool]:
+    """The record's metadata and whether it was readable."""
+    meta, why = read_meta_or_why(ctx, record)
+    return meta, not why
 
 
 def unreachable(ctx: OpContext, err: HcError) -> None:
@@ -190,7 +197,13 @@ def _collect_garbage(ctx: OpContext, live_objects: FrozenSet[str]) -> None:
     stale = [obj for obj, mtime in store.objects().items() if obj not in live_objects and now - mtime > META_GC_AGE_S]
     for obj in stale:
         store.remove(obj)
+        claudetext.remove_all(ctx.pack_state, obj)
     activity.forget(ctx, stale)
+    try:
+        keep = live_objects | frozenset(store.objects())
+    except OSError:
+        return
+    claudetext.collect_orphans(ctx.pack_state, keep, now, META_GC_AGE_S)
 
 
 SCREEN_READ_RESERVE_S: Final = 2.0
