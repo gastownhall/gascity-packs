@@ -139,8 +139,25 @@ def _darwin_user_temp(platform: str = sys.platform) -> Optional[str]:
     try:
         value = os.confstr("CS_DARWIN_USER_TEMP_DIR")
     except (ValueError, OSError):
+        value = None
+    if value:
+        return value
+    # CPython does not expose CS_DARWIN_USER_TEMP_DIR in os.confstr_names, so
+    # the call above raises ValueError on every Python; getconf answers the
+    # same per-user directory.
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
         return None
-    return value or None
+    return out or None
 
 
 def create(city_dir: str, obj: str, spec: SpawnSpec) -> str:
