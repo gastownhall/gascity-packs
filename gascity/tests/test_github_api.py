@@ -72,7 +72,7 @@ class GitHubAPITests(unittest.TestCase):
             "state": "open",
             "user": {"login": "contributor"},
             "head": {"sha": "abc123", "ref": "fix/bug", "repo": {"full_name": "fork/repo"}},
-            "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+            "base": {"sha": "def456", "ref": "main", "repo": {"full_name": "owner/repo"}},
             "html_url": "https://github.com/owner/repo/pull/9",
             "url": "https://api.github.com/repos/owner/repo/pulls/9",
             "created_at": "2026-05-01T00:00:00Z",
@@ -87,6 +87,7 @@ class GitHubAPITests(unittest.TestCase):
         self.assertEqual(snapshot["head_sha"], "abc123")
         self.assertEqual(snapshot["head_ref"], "fix/bug")
         self.assertEqual(snapshot["base_ref"], "main")
+        self.assertEqual(snapshot["base_sha"], "def456")
         self.assertEqual(snapshot["author"], "contributor")
 
     def test_actor_returns_authenticated_login(self) -> None:
