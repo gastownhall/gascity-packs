@@ -79,11 +79,12 @@ APPROVAL_VERDICTS_JSON="$(printf '%s\n' "${APPROVAL_VERDICTS[@]}" \
   | jq -Rsc 'split("\n") | map(select(. != "")) | map(ascii_downcase)')"
 
 is_approved() {
-  local candidate known
+  local candidate known folded
   candidate="$(printf '%s' "${1-}" | tr '[:upper:]' '[:lower:]')"
   [ -n "$candidate" ] || return 1
   for known in "${APPROVAL_VERDICTS[@]}"; do
-    if [ "$candidate" = "${known,,}" ]; then
+    folded="$(printf '%s' "$known" | tr '[:upper:]' '[:lower:]')"
+    if [ "$candidate" = "$folded" ]; then
       return 0
     fi
   done
@@ -91,10 +92,15 @@ is_approved() {
 }
 
 GC_ERR="$(mktemp)"
-# EXIT alone does not fire on an untrapped signal, and check gates run under a
-# documented 10m dispatcher budget -- timeout kills are an expected path, not a
-# hypothetical one, so each would leak this capture file. SIGKILL leaks either way.
-trap 'rm -f "$GC_ERR"' EXIT INT TERM HUP
+# EXIT only: bash runs the EXIT trap before it re-raises an untrapped TERM or
+# HUP, so the capture file goes and the gate still dies of the signal;
+# trapping those signals here would absorb them. Bash 3.2 (macOS /bin/bash and
+# /bin/sh) also runs this trap with $? = 0 after a fatal expansion error, such as
+# an unbound variable or a bad substitution, so the trap exits 1 itself unless
+# the gate set gate_done=1 on an intended success.
+gate_done=0
+gate_rc=0
+trap 'gate_rc=$?; rm -f "$GC_ERR"; if [ "$gate_rc" -eq 0 ] && [ "$gate_done" -ne 1 ]; then exit 1; fi' EXIT
 if ! ROOT_JSON="$(gc bd show "$ROOT_ID" --json 2>"$GC_ERR")"; then
   echo "review check: note: gc bd show $ROOT_ID failed: $(tail -c 400 "$GC_ERR" | tr '\n' ' ')" >&2
 fi
@@ -237,6 +243,7 @@ if [ "$REVIEW_MODE" = "report" ]; then
   fi
   if [ -n "$REPORT_MODE_PATH" ]; then
     echo "Implementation review report mode satisfied: $REPORT_MODE_PATH"
+    gate_done=1
     exit 0
   fi
   echo "Implementation review report mode needs a review report path"
@@ -309,6 +316,7 @@ LANE_STATUS="$(printf '%s\n' "$MATCHES" | jq -r \
 if [ -z "$VERDICT" ]; then
   if [ "$LANE_STATUS" = "approved" ]; then
     echo "Implementation review approved from lane verdicts"
+    gate_done=1
     exit 0
   fi
   echo "Implementation review needs another iteration: ${LANE_STATUS:-missing verdict}"
@@ -317,6 +325,7 @@ fi
 
 if is_approved "$VERDICT"; then
   echo "Implementation review approved"
+  gate_done=1
   exit 0
 fi
 

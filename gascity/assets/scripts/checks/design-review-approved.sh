@@ -44,10 +44,15 @@ if [ -z "$BEAD_ID" ]; then
 fi
 
 GC_ERR="$(mktemp)"
-# EXIT alone does not fire on an untrapped signal, and check gates run under a
-# documented 10m dispatcher budget -- timeout kills are an expected path, not a
-# hypothetical one, so each would leak this capture file. SIGKILL leaks either way.
-trap 'rm -f "$GC_ERR"' EXIT INT TERM HUP
+# EXIT only: bash runs the EXIT trap before it re-raises an untrapped TERM or
+# HUP, so the capture file goes and the gate still dies of the signal;
+# trapping those signals here would absorb them. Bash 3.2 (macOS /bin/bash and
+# /bin/sh) also runs this trap with $? = 0 after a fatal expansion error, such as
+# an unbound variable or a bad substitution, so the trap exits 1 itself unless
+# the gate set gate_done=1 on an intended success.
+gate_done=0
+gate_rc=0
+trap 'gate_rc=$?; rm -f "$GC_ERR"; if [ "$gate_rc" -eq 0 ] && [ "$gate_done" -ne 1 ]; then exit 1; fi' EXIT
 BEAD_JSON=$(gc bd show "$BEAD_ID" --json 2>"$GC_ERR") || {
     echo "ERROR: gc bd show $BEAD_ID failed: $(tail -c 400 "$GC_ERR" | tr '\n' ' ')" >&2
     exit 1
@@ -89,6 +94,7 @@ VERDICT=$(
 case "$VERDICT" in
     done|approved|pass)
         echo "Design review approved"
+        gate_done=1
         exit 0
         ;;
     iterate|fail|retry|"")
